@@ -33,6 +33,8 @@ const state = {
   overlays: new Map(), // page id -> overlay items
   signIndex: 0,
   formValues: {},
+  meta: { title: "", author: "", subject: "", keywords: "" },
+  outline: [], // { id, title, pageId, level }
 };
 const history = C.createHistory(40);
 const dirty = C.createDirty();
@@ -235,9 +237,12 @@ async function openFiles(fileList) {
     for (const { file, bytes } of pdfs) {
       try {
         const opened = await openPdf(file.name, bytes);
+        const first = !state.pages.length && !added.length;
         nameFrom(file.name);
         if (opened.locked) notes.push(`${file.name} is locked, so its pages were opened as images. Its text can't be selected.`);
-        added.push(...pagesOf(opened));
+        const fresh = pagesOf(opened);
+        added.push(...fresh);
+        if (first) await importInfo(opened, fresh);
       } catch (err) {
         problems.push(err.userMessage || err.message);
       }
@@ -298,7 +303,8 @@ async function swapIn(bytes) {
   const keep = selectedIndices();
   const file = await registerPdf(`${state.base}.pdf`, bytes);
   pushHistory();
-  state.pages = pagesOf(file);
+  const old = state.pages;
+  state.pages = pagesOf(file).map((p, i) => (old.length === file.pageCount ? { ...p, id: old[i].id } : p));
   state.selected = new Set(keep.map((i) => state.pages[i] && state.pages[i].id).filter(Boolean));
   state.formValues = {};
   dirty.mark();
@@ -458,6 +464,7 @@ function render() {
   updateSplitInfo();
   if (editing) renderEditor();
   if (state.tool === "forms") renderForms();
+  if (state.tool === "info") renderInfo();
 }
 
 // ---------- tools ----------
@@ -475,6 +482,7 @@ function setTool(tool) {
   for (const s of $$("[data-panel]")) s.hidden = s.dataset.panel !== tool;
   if (tool === "compress") $("#cmp-result").textContent = "";
   if (tool === "flatten") $("#fl-info").textContent = "";
+  if (tool === "headfoot") hfFocus = hfFocus || $("#hf-footer-center");
   if (OVERLAY_TOOLS[tool]) {
     const first = selectedIndices()[0];
     if (first !== undefined) state.signIndex = first;
@@ -667,6 +675,8 @@ async function doNumbers() {
     start: Math.floor(Number($("#num-start").value) || 0),
     size: Math.min(48, Math.max(6, Number($("#num-size").value) || 11)),
     skipFirst: $("#num-skip").checked,
+    font: $("#num-font").value,
+    ...(await fontPack($("#num-font").value)),
   };
   await bake((doc) => ops.stampNumbers(L, doc, opts));
   return "Page numbers added";
@@ -688,14 +698,23 @@ async function doWatermark() {
     angle: Number($("#wm-angle").value),
     color: $("#wm-color").value,
     only,
+    font: $("#wm-font").value,
+    ...(await fontPack($("#wm-font").value, true)),
   };
   await bake((doc) => ops.stampWatermark(L, doc, opts));
   return "Watermark added";
 }
 
+/** Assembles `pages` for export and adds the document info and bookmarks. */
+async function assembleOut(pages) {
+  const doc = await ops.assemble(L, getBytes, pages);
+  ops.applyDocInfo(L, doc, state.meta, C.outlineForPages(state.outline, pages));
+  return doc;
+}
+
 async function doSave() {
   needPages();
-  const doc = await ops.assemble(L, getBytes, state.pages);
+  const doc = await assembleOut(state.pages);
   const name = outName("edited");
   const size = download(await doc.save(), name, "application/pdf");
   dirty.clear();
@@ -705,7 +724,7 @@ async function doSave() {
 
 async function doPrint() {
   needPages();
-  const doc = await ops.assemble(L, getBytes, state.pages);
+  const doc = await assembleOut(state.pages);
   const name = outName("print");
   const blob = new Blob([await doc.save()], { type: "application/pdf" });
   if (C.isIOS(navigator.userAgent, navigator.platform, navigator.maxTouchPoints)) {
@@ -797,7 +816,7 @@ async function doExportChecked() {
   needPages();
   const sel = selectedIndices();
   if (!sel.length) throw userError("Check pages first.");
-  const doc = await ops.assemble(L, getBytes, sel.map((i) => state.pages[i]));
+  const doc = await assembleOut(sel.map((i) => state.pages[i]));
   const name = outName("checked");
   const size = download(await doc.save(), name, "application/pdf");
   return `Saved ${name} (${C.formatBytes(size)})`;
@@ -1391,18 +1410,28 @@ $("#tx-italic").addEventListener("click", () => {
   applyTextStyle();
 });
 
-async function fontOptsFor(map) {
-  const files = new Set();
-  for (const items of Object.values(map)) {
-    for (const it of items) {
-      const file = C.embeddedFontFile(it.font, it.bold);
-      if (file) files.add(file);
-    }
-  }
+async function fontPackFor(files) {
   if (!files.size) return {};
   const fontFiles = {};
   for (const name of files) fontFiles[name] = await loadFontFile(name);
   return { fontkit: await loadFontkit(), fontFiles };
+}
+
+/** Font data for a tool's font choice, or nothing for the built-in fonts. */
+function fontPack(font, bold = false) {
+  const file = C.embeddedFontFile(font, bold);
+  return fontPackFor(new Set(file ? [file] : []));
+}
+
+async function fontOptsFor(map) {
+  const files = new Set();
+  for (const items of Object.values(map)) {
+    for (const it of items) {
+      const file = it.type === "ann" ? (it.kind === "note" && C.needsUnicode(it.text) ? "DejaVuSans.ttf" : null) : C.embeddedFontFile(it.font, it.bold);
+      if (file) files.add(file);
+    }
+  }
+  return fontPackFor(files);
 }
 
 async function applyOverlays(type) {
@@ -1416,7 +1445,7 @@ async function applyOverlays(type) {
     if (items.length) map[i] = items;
   });
   if (!Object.keys(map).length) throw userError({ text: "Add text first.", ann: "Add a mark first.", image: "Add a signature first." }[type]);
-  const opts = type === "text" ? await fontOptsFor(map) : {};
+  const opts = type === "text" || type === "ann" ? await fontOptsFor(map) : {};
   await bake((doc) => ops.stampOverlays(L, doc, map, opts));
   state.overlays = C.clearOverlaysOfType(state.overlays, type);
   activeOv = null;
@@ -1607,6 +1636,156 @@ async function doFlatten() {
   $("#fl-info").textContent = `Flattened ${parts.join(" and ")}.${kept}`;
   return "Flattened";
 }
+
+// ---------- header and footer ----------
+
+let hfFocus = null;
+const HF_FIELDS = $$(".hf-row input");
+
+for (const input of HF_FIELDS) input.addEventListener("focus", () => (hfFocus = input));
+for (const chip of $$("[data-token]")) {
+  chip.addEventListener("pointerdown", (e) => e.preventDefault());
+  chip.addEventListener("click", () => {
+    const input = hfFocus || $("#hf-footer-center");
+    input.focus();
+    input.setRangeText(`{${chip.dataset.token}}`, input.selectionStart ?? input.value.length, input.selectionEnd ?? input.value.length, "end");
+  });
+}
+
+async function doHeaderFooter() {
+  needPages();
+  const val = (row, col) => $(`#hf-${row}-${col}`).value;
+  const rows = (row) => ({ left: val(row, "left"), center: val(row, "center"), right: val(row, "right") });
+  const header = rows("header");
+  const footer = rows("footer");
+  if (!C.hfSlots({ header, footer }).length) throw userError("Type text in at least one box.");
+  let only = null;
+  if (radio("hf-pages") === "selected") {
+    only = selectedIndices();
+    if (!only.length) throw userError("Check pages first.");
+  }
+  const font = $("#hf-font").value;
+  const opts = {
+    header,
+    footer,
+    only,
+    font,
+    size: Math.min(48, Math.max(6, Number($("#hf-size").value) || 10)),
+    skipFirst: $("#hf-skip").checked,
+    date: new Date().toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" }),
+    file: state.base || "document",
+    ...(await fontPack(font)),
+  };
+  await bake((doc) => ops.stampHeaderFooter(L, doc, opts));
+  return "Header and footer added";
+}
+
+// ---------- info and bookmarks ----------
+
+const META_FIELDS = ["title", "author", "subject", "keywords"];
+const MAX_LEVEL = 4;
+
+function markDirtyQuiet() {
+  dirty.mark();
+  $("#save .dirty-dot").hidden = false;
+  $("#save").title = "Unsaved changes";
+}
+
+/** Fills the info fields and bookmarks from the first PDF opened, when none were set yet. */
+async function importInfo(file, pages) {
+  if (META_FIELDS.some((k) => state.meta[k]) || state.outline.length) return;
+  try {
+    const info = (await file.pjs.getMetadata()).info || {};
+    state.meta = { title: info.Title || "", author: info.Author || "", subject: info.Subject || "", keywords: info.Keywords || "" };
+    const out = [];
+    const walk = async (nodes, level) => {
+      for (const n of nodes) {
+        if (out.length >= 500) return;
+        let dest = n.dest;
+        if (typeof dest === "string") dest = await file.pjs.getDestination(dest);
+        if (Array.isArray(dest) && dest[0] && typeof dest[0] === "object") {
+          const index = await file.pjs.getPageIndex(dest[0]);
+          if (pages[index] && String(n.title || "").trim()) out.push({ id: uid("b"), title: String(n.title).trim(), pageId: pages[index].id, level: Math.min(level, MAX_LEVEL) });
+        }
+        if (n.items?.length) await walk(n.items, level + 1);
+      }
+    };
+    await walk((await file.pjs.getOutline()) || [], 0);
+    state.outline = out;
+  } catch {
+    // A file whose info cannot be read opens without it.
+  }
+}
+
+const pageNo = (pageId) => state.pages.findIndex((p) => p.id === pageId) + 1;
+
+function renderInfo() {
+  for (const k of META_FIELDS) if (document.activeElement !== $(`#meta-${k}`)) $(`#meta-${k}`).value = state.meta[k];
+  const list = $("#bm-list");
+  const focus = document.activeElement?.closest?.(".bm") ? [document.activeElement.closest(".bm").dataset.id, document.activeElement.dataset.f] : null;
+  list.innerHTML = state.outline
+    .map((b, i) => {
+      const n = pageNo(b.pageId);
+      const btn = (act, ic, label, off) => `<button class="icon-btn" type="button" data-bm="${act}" aria-label="${label}"${off ? " disabled" : ""}>${icon(ic)}</button>`;
+      return `<li class="bm" data-id="${b.id}" style="--lv:${b.level}">
+        <input type="text" data-f="title" value="${esc(b.title)}" aria-label="Bookmark title" autocomplete="off">
+        <div class="bm-row">
+          <label class="bm-page">Page <input type="number" data-f="page" min="1" max="${state.pages.length}" value="${n || ""}" inputmode="numeric" aria-label="Bookmark page"></label>
+          <span class="bm-btns">${btn("out", "left", "Move left", b.level === 0)}${btn("in", "right", "Nest under the bookmark above", i === 0 || b.level > state.outline[i - 1].level)}${btn("up", "up", "Move up", i === 0)}${btn("down", "down", "Move down", i === state.outline.length - 1)}${btn("del", "trash", "Delete bookmark")}</span>
+        </div>
+      </li>`;
+    })
+    .join("");
+  if (focus) $(`.bm[data-id="${focus[0]}"] [data-f="${focus[1]}"]`, list)?.focus();
+  $("#bm-add").disabled = !state.pages.length;
+}
+
+for (const k of META_FIELDS) {
+  $(`#meta-${k}`).addEventListener("input", (e) => {
+    state.meta[k] = e.target.value;
+    markDirtyQuiet();
+  });
+}
+$("#bm-add").addEventListener("click", () => {
+  if (!state.pages.length) return;
+  const index = selectedIndices()[0] ?? 0;
+  const last = state.outline[state.outline.length - 1];
+  state.outline.push({ id: uid("b"), title: `Page ${index + 1}`, pageId: state.pages[index].id, level: last ? last.level : 0 });
+  markDirtyQuiet();
+  renderInfo();
+  const inputs = $$('.bm [data-f="title"]');
+  inputs[inputs.length - 1].select();
+});
+$("#bm-list").addEventListener("input", (e) => {
+  const li = e.target.closest(".bm");
+  const b = li && state.outline.find((o) => o.id === li.dataset.id);
+  if (!b) return;
+  if (e.target.dataset.f === "title") b.title = e.target.value;
+  else {
+    const n = Math.floor(Number(e.target.value));
+    if (n >= 1 && n <= state.pages.length) b.pageId = state.pages[n - 1].id;
+  }
+  markDirtyQuiet();
+});
+$("#bm-list").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-bm]");
+  const li = btn && btn.closest(".bm");
+  const i = li ? state.outline.findIndex((o) => o.id === li.dataset.id) : -1;
+  if (i < 0 || btn.disabled) return;
+  const list = state.outline;
+  const act = btn.dataset.bm;
+  if (act === "del") list.splice(i, 1);
+  else if (act === "in") list[i].level = Math.min(MAX_LEVEL, list[i].level + 1);
+  else if (act === "out") list[i].level = Math.max(0, list[i].level - 1);
+  else {
+    const j = act === "up" ? i - 1 : i + 1;
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  state.outline = C.clampOutlineLevels(list);
+  markDirtyQuiet();
+  renderInfo();
+  $(`.bm[data-id="${li.dataset.id}"] [data-bm="${act}"]:not(:disabled)`)?.focus();
+});
 
 const doText = () => applyOverlays("text");
 const doSign = () => applyOverlays("image");
@@ -1864,6 +2043,7 @@ $("#crop-go").addEventListener("click", () => run("Cropping", doCrop));
 $("#rs-go").addEventListener("click", () => run("Resizing", doResize));
 $("#rs-size").addEventListener("change", () => ($("#rs-custom").hidden = $("#rs-size").value !== "custom"));
 $("#fl-go").addEventListener("click", () => run("Flattening", doFlatten));
+$("#hf-go").addEventListener("click", () => run("Adding header and footer", doHeaderFooter));
 $("#export-checked").addEventListener("click", () => run("Saving", doExportChecked));
 $("#sel-export").addEventListener("click", () => run("Saving", doExportChecked));
 $("#sel-check").addEventListener("click", applySelRanges);

@@ -47,6 +47,11 @@
   <symbol id="i-redact" viewBox="0 0 24 24"><path d="M4 6h7M4 18h12"/><rect x="4" y="9.5" width="16" height="5" rx="1.5" fill="currentColor"/></symbol>
   <symbol id="i-crop" viewBox="0 0 24 24"><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14"/></symbol>
   <symbol id="i-flatten" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5zM3 13l9 5 9-5"/></symbol>
+  <symbol id="i-header" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 8.5h18M3 15.5h18"/></symbol>
+  <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M7 3h10a1 1 0 0 1 1 1v17l-6-4-6 4V4a1 1 0 0 1 1-1z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
   <symbol id="i-compress" viewBox="0 0 24 24"><path d="M9 3v5H4M15 3v5h5M9 21v-5H4M15 21v-5h5"/></symbol>
   <symbol id="i-marker" viewBox="0 0 24 24"><path d="m15 5 4 4-9 9H6v-4zM13 7l4 4M4 21h7"/></symbol>
   <symbol id="i-hl" viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="8" rx="2" fill="currentColor" opacity=".3" stroke="none"/><path d="M5 12h14"/></symbol>
@@ -87,6 +92,8 @@
       <button role="menuitemradio" aria-checked="false" data-tool="redact" data-short="Redact"><svg class="ic"><use href="#i-redact"/></svg><span>Redact</span></button>
       <button role="menuitemradio" aria-checked="false" data-tool="crop" data-short="Crop"><svg class="ic"><use href="#i-crop"/></svg><span>Crop & size</span></button>
       <button role="menuitemradio" aria-checked="false" data-tool="flatten" data-short="Flatten"><svg class="ic"><use href="#i-flatten"/></svg><span>Flatten</span></button>
+      <button role="menuitemradio" aria-checked="false" data-tool="headfoot" data-short="Header"><svg class="ic"><use href="#i-header"/></svg><span>Header &amp; footer</span></button>
+      <button role="menuitemradio" aria-checked="false" data-tool="info" data-short="Info"><svg class="ic"><use href="#i-bookmark"/></svg><span>Info &amp; bookmarks</span></button>
     </div>
   </div>
 </nav>
@@ -172,7 +179,7 @@
     </section>
 
     <section data-panel="numbers" hidden>
-      <h2>Page numbers</h2>
+      <h2>Page numbers <button class="help-btn" type="button" data-help="numbers" aria-label="Help about page numbers"><svg class="ic"><use href="#i-help"/></svg></button></h2>
       <div class="field">Position
         <div class="pos-pick" role="radiogroup" aria-label="Position">
           <label title="Top left"><input type="radio" name="num-pos" value="top-left"><span></span></label>
@@ -190,13 +197,15 @@
         <label class="field">Start at<input id="num-start" type="number" min="0" value="1" inputmode="numeric"></label>
         <label class="field">Size<input id="num-size" type="number" min="6" max="48" value="11" inputmode="numeric"></label>
       </div>
+      <label class="field">Font<select id="num-font" aria-label="Font"><option value="helvetica">Helvetica</option><option value="dejavu">DejaVu Sans</option></select></label>
       <label class="check"><input id="num-skip" type="checkbox"><span>Skip first page</span></label>
       <button class="btn primary wide" id="num-go" type="button"><svg class="ic"><use href="#i-check"/></svg>Apply</button>
     </section>
 
     <section data-panel="watermark" hidden>
-      <h2>Watermark</h2>
+      <h2>Watermark <button class="help-btn" type="button" data-help="watermark" aria-label="Help about watermarks"><svg class="ic"><use href="#i-help"/></svg></button></h2>
       <label class="field">Text<input id="wm-text" type="text" value="DRAFT" autocomplete="off"></label>
+      <label class="field">Font<select id="wm-font" aria-label="Font"><option value="helvetica">Helvetica</option><option value="dejavu">DejaVu Sans</option></select></label>
       <label class="field">Size <output id="wm-size-out">60</output><input id="wm-size" type="range" min="12" max="160" value="60"></label>
       <label class="field">Opacity <output id="wm-op-out">20%</output><input id="wm-op" type="range" min="5" max="100" value="20"></label>
       <label class="field">Angle <output id="wm-angle-out">45°</output><input id="wm-angle" type="range" min="-90" max="90" step="5" value="45"></label>
@@ -319,6 +328,39 @@
       <label class="check"><input id="fl-annots" type="checkbox" checked><span>Comments and markup</span></label>
       <p class="hint" id="fl-info" aria-live="polite"></p>
       <button class="btn primary wide" id="fl-go" type="button"><svg class="ic"><use href="#i-flatten"/></svg>Flatten</button>
+    </section>
+    <section data-panel="headfoot" hidden>
+      <h2>Header &amp; footer <button class="help-btn" type="button" data-help="headfoot" aria-label="Help about headers and footers"><svg class="ic"><use href="#i-help"/></svg></button></h2>
+      <div class="chips" role="group" aria-label="Insert">
+        <button class="chip" type="button" data-token="page">Page</button><button class="chip" type="button" data-token="total">Total</button><button class="chip" type="button" data-token="date">Date</button><button class="chip" type="button" data-token="file">File</button>
+      </div>
+      <h3>Header</h3>
+      <label class="hf-row"><span>Left</span><input id="hf-header-left" type="text" placeholder="{file}" autocomplete="off" spellcheck="false" aria-label="Header left"></label>
+      <label class="hf-row"><span>Center</span><input id="hf-header-center" type="text" placeholder="" autocomplete="off" spellcheck="false" aria-label="Header center"></label>
+      <label class="hf-row"><span>Right</span><input id="hf-header-right" type="text" placeholder="{date}" autocomplete="off" spellcheck="false" aria-label="Header right"></label>
+      <h3>Footer</h3>
+      <label class="hf-row"><span>Left</span><input id="hf-footer-left" type="text" placeholder="" autocomplete="off" spellcheck="false" aria-label="Footer left"></label>
+      <label class="hf-row"><span>Center</span><input id="hf-footer-center" type="text" placeholder="{page} of {total}" autocomplete="off" spellcheck="false" aria-label="Footer center"></label>
+      <label class="hf-row"><span>Right</span><input id="hf-footer-right" type="text" placeholder="" autocomplete="off" spellcheck="false" aria-label="Footer right"></label>
+      <div class="pair size-font">
+        <label class="field">Size<input id="hf-size" type="number" min="6" max="48" value="10" inputmode="numeric"></label>
+        <label class="field">Font<select id="hf-font" aria-label="Font"><option value="helvetica">Helvetica</option><option value="dejavu">DejaVu Sans</option></select></label>
+      </div>
+      <label class="check"><input id="hf-skip" type="checkbox"><span>Skip first page</span></label>
+      <div class="field">Pages
+        <div class="seg" role="radiogroup" aria-label="Pages"><label><input type="radio" name="hf-pages" value="all" checked><span>All</span></label><label><input type="radio" name="hf-pages" value="selected"><span>Checked</span></label></div>
+      </div>
+      <button class="btn primary wide" id="hf-go" type="button"><svg class="ic"><use href="#i-check"/></svg>Apply</button>
+    </section>
+    <section data-panel="info" hidden>
+      <h2>Info &amp; bookmarks <button class="help-btn" type="button" data-help="info" aria-label="Help about document info and bookmarks"><svg class="ic"><use href="#i-help"/></svg></button></h2>
+      <label class="field">Title<input id="meta-title" type="text" autocomplete="off"></label>
+      <label class="field">Author<input id="meta-author" type="text" autocomplete="off"></label>
+      <label class="field">Subject<input id="meta-subject" type="text" autocomplete="off"></label>
+      <label class="field">Keywords<input id="meta-keywords" type="text" autocomplete="off" placeholder="one, two, three"></label>
+      <div class="bm-head"><h3>Bookmarks</h3><button class="btn" id="bm-add" type="button"><svg class="ic"><use href="#i-plus"/></svg>Add</button></div>
+      <ol class="bm-list" id="bm-list"></ol>
+      <p class="hint">Saved when you save, export or print.</p>
     </section>
 
     <section data-panel="forms" hidden>
@@ -446,17 +488,27 @@
       <h4>Flatten</h4>
       <p>Flatten draws form fields and annotations, such as comments, highlights and stamps added in other apps, into the page so they can no longer be edited or removed. Links keep working. An annotation with no saved appearance is left as it is. Marks made with Annotate are already part of the page.</p>
     </section>
+    <section id="help-headfoot">
+      <h4>Header &amp; footer</h4>
+      <p>Type text for the left, center or right of the top and bottom of each page. Tap Page, Total, Date or File to insert a token into the box you last used. {page} becomes the page's position in the document, {total} the number of pages, {date} today's date, and {file} the file name without .pdf.</p>
+      <p>Use Skip first page to leave the cover blank, or Checked to add the text only to the checked pages. If the left, center and right texts are long, they can overlap. Helvetica draws Western European letters, and DejaVu Sans also draws symbols such as ✓. Other characters become ?.</p>
+    </section>
+    <section id="help-info">
+      <h4>Info &amp; bookmarks</h4>
+      <p>The title, author, subject and keywords are stored in the file and shown by viewers and search tools. They are added when you save, export or print. If the first PDF you open already has them, they are filled in.</p>
+      <p>A bookmark is a clickable outline entry that jumps to a page. Tap Add for a bookmark on the current page, then change its title or page number. The arrows move a bookmark up or down, and the side arrows nest it under the bookmark above it. A bookmark follows its page when pages are reordered, and it is left out if its page is deleted or not exported.</p>
+    </section>
     <section id="help-print">
       <h4>Print</h4>
       <p>The print button at the top prints every page in the grid with the edits you have applied. Text, marks and signatures that haven't been applied are not printed. On iPhone and iPad it opens the share sheet, where you tap Print.</p>
     </section>
     <section id="help-numbers">
       <h4>Page numbers</h4>
-      <p>Choose a corner or the center, a format such as 1 of 9, a start number, and whether to skip the first page. Tap Apply to add them.</p>
+      <p>Choose a corner or the center, a format such as 1 of 9, a start number, and whether to skip the first page. DejaVu Sans can be chosen as the font. Tap Apply to add them.</p>
     </section>
     <section id="help-watermark">
       <h4>Watermark</h4>
-      <p>Enter text, then set size, opacity, angle and color. Apply it to all pages or only the checked ones.</p>
+      <p>Enter text, then set size, opacity, angle and color. Choose DejaVu Sans to draw accented letters and symbols such as ✓. Apply it to all pages or only the checked ones.</p>
     </section>
     <section id="help-toimages">
       <h4>PDF to images</h4>

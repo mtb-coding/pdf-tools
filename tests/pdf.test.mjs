@@ -336,3 +336,81 @@ test("flatten draws annotation appearances into the page and keeps links", async
   await task.destroy();
   assert.equal((await L.PDFDocument.load(bytes)).getForm().getFields().length, 0);
 });
+
+async function dejavu() {
+  return { fontkit: await loadFontkit(), fontFiles: { "DejaVuSans.ttf": await loadFontFile("DejaVuSans.ttf"), "DejaVuSans-Bold.ttf": await loadFontFile("DejaVuSans-Bold.ttf") } };
+}
+
+test("headers and footers expand tokens, honor skip-first and draw Unicode with DejaVu", async () => {
+  const doc = await L.PDFDocument.load(await sample(3));
+  await ops.stampHeaderFooter(L, doc, {
+    header: { left: "{file}", right: "{date}" },
+    footer: { center: "Page {page} of {total} ✓" },
+    date: "May 1, 2026",
+    file: "report",
+    skipFirst: true,
+    font: "dejavu",
+    ...(await dejavu()),
+  });
+  const t = await pageTexts(await doc.save());
+  assert.ok(!/report|May 1/.test(t[0].text), "first page skipped: " + t[0].text);
+  assert.match(t[1].text, /report/);
+  assert.match(t[1].text, /May 1, 2026/);
+  assert.match(t[1].text, /Page 2 of 3 ✓/);
+  assert.match(t[2].text, /Page 3 of 3 ✓/);
+  const footer = t[2].items.find((i) => i.str.includes("Page 3 of"));
+  const header = t[2].items.find((i) => i.str === "report");
+  assert.ok(footer.transform[5] < 40 && header.transform[5] > 740, "footer low and header high");
+  const right = t[2].items.find((i) => i.str === "May 1, 2026");
+  assert.ok(right.transform[4] > 450 && header.transform[4] < 60, "right and left alignment");
+});
+
+test("Helvetica header text replaces unsupported characters instead of failing", async () => {
+  const doc = await L.PDFDocument.load(await sample(1));
+  await ops.stampHeaderFooter(L, doc, { footer: { left: "ok ✓" } });
+  assert.match((await pageTexts(await doc.save()))[0].text, /ok \?/);
+});
+
+test("numbers and watermark can use DejaVu Sans, and sticky notes switch to it when needed", async () => {
+  const doc = await L.PDFDocument.load(await sample(2));
+  const fonts = await dejavu();
+  await ops.stampNumbers(L, doc, { format: "pageNOfN", font: "dejavu", ...fonts });
+  await ops.stampWatermark(L, doc, { text: "Entwürf ✓", angle: 0, font: "dejavu", ...fonts });
+  await ops.stampOverlays(L, doc, { 0: [{ type: "ann", kind: "note", x: 0.1, y: 0.1, w: 0.4, h: 0.05, text: "Done ✓", color: "#ffe36e", size: 11 }] }, fonts);
+  const t = await pageTexts(await doc.save());
+  assert.match(t[0].text, /Page 1 of 2/);
+  assert.match(t[0].text, /Entwürf ✓/);
+  assert.match(t[0].text, /Done ✓/);
+  const plain = await L.PDFDocument.load(await sample(1));
+  await ops.stampOverlays(L, plain, { 0: [{ type: "ann", kind: "note", x: 0.1, y: 0.1, w: 0.4, h: 0.05, text: "Plain", color: "#ffe36e" }] });
+  assert.match((await pageTexts(await plain.save()))[0].text, /Plain/);
+});
+
+test("document info and bookmarks are written and clickable", async () => {
+  const doc = await L.PDFDocument.load(await sample(4));
+  ops.applyDocInfo(L, doc, { title: "Título ✓", author: "Ada", subject: "Notes", keywords: "a, b, c" }, [
+    { title: "Intro", page: 0, level: 0 },
+    { title: "Detail", page: 1, level: 1 },
+    { title: "Deeper", page: 2, level: 5 },
+    { title: "End", page: 3, level: 0 },
+    { title: "Nowhere", page: 9, level: 0 },
+  ]);
+  const bytes = await doc.save();
+  const reread = await L.PDFDocument.load(bytes);
+  assert.equal(reread.getTitle(), "Título ✓");
+  assert.equal(reread.getAuthor(), "Ada");
+  assert.equal(reread.getKeywords(), "a, b, c");
+  const task = pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 });
+  const pdf = await task.promise;
+  const outline = await pdf.getOutline();
+  assert.deepEqual(outline.map((o) => o.title), ["Intro", "End"]);
+  assert.deepEqual(outline[0].items.map((o) => o.title), ["Detail"]);
+  assert.deepEqual(outline[0].items[0].items.map((o) => o.title), ["Deeper"]);
+  const idx = async (o) => pdf.getPageIndex(o.dest[0]);
+  assert.deepEqual([await idx(outline[0]), await idx(outline[0].items[0]), await idx(outline[0].items[0].items[0]), await idx(outline[1])], [0, 1, 2, 3]);
+  await task.destroy();
+  const cleared = await L.PDFDocument.load(bytes);
+  ops.applyDocInfo(L, cleared, { title: "", author: "" }, []);
+  assert.equal(cleared.getTitle(), undefined);
+  assert.equal(cleared.catalog.has(L.PDFName.of("Outlines")), false);
+});

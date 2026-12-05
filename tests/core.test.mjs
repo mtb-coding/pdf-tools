@@ -317,3 +317,30 @@ test("toolGroups keeps the main tabs and moves the rest to the menu", () => {
   assert.equal(C.isMenuTool("text"), false);
   assert.equal(C.isMenuTool("some-future-tool"), true);
 });
+
+test("needsUnicode flags characters outside the standard fonts", () => {
+  assert.equal(C.needsUnicode("Plain text, café, “quotes” – €5"), false);
+  assert.equal(C.needsUnicode("Done ✓"), true);
+  assert.equal(C.needsUnicode("Привет"), true);
+  assert.equal(C.needsUnicode(""), false);
+});
+
+test("expandTokens and hfSlots", () => {
+  const v = { page: 3, total: 9, date: "May 1, 2026", file: "report" };
+  assert.equal(C.expandTokens("{file} - Page {PAGE} of {total} ({date}) {other}", v), "report - Page 3 of 9 (May 1, 2026) {other}");
+  assert.deepEqual(C.hfSlots({ header: { left: " {file} ", center: "", right: "x" }, footer: { center: "{page}" } }), [
+    { pos: "top-left", template: "{file}" },
+    { pos: "top-right", template: "x" },
+    { pos: "bottom-center", template: "{page}" },
+  ]);
+});
+
+test("clampOutlineLevels and outlineForPages", () => {
+  assert.deepEqual(C.clampOutlineLevels([{ level: 2 }, { level: 1 }, { level: 4 }, { level: 0 }]).map((i) => i.level), [0, 1, 2, 0]);
+  const pages = [{ id: "a" }, { id: "b" }];
+  const out = C.outlineForPages(
+    [{ title: " One ", pageId: "b", level: 1 }, { title: "Gone", pageId: "z" }, { title: "  ", pageId: "a" }, { title: "Two", pageId: "a" }],
+    pages,
+  );
+  assert.deepEqual(out, [{ title: "One", page: 1, level: 1 }, { title: "Two", page: 0, level: 0 }]);
+});

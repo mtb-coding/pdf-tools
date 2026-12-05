@@ -769,3 +769,59 @@ export const MAIN_TOOLS = ["organize", "split", "text", "annotate", "sign", "com
 export function isMenuTool(tool) {
   return !MAIN_TOOLS.includes(tool);
 }
+
+// ---------- headers, footers and unicode ----------
+
+const WIN_ANSI_EXTRA = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ";
+
+/** True when the standard PDF fonts cannot draw every character of `text`. */
+export function needsUnicode(text) {
+  for (const ch of String(text || "")) {
+    const c = ch.codePointAt(0);
+    if (c === 10 || c === 13 || c === 9 || (c >= 0x20 && c <= 0x7e) || (c >= 0xa0 && c <= 0xff) || WIN_ANSI_EXTRA.includes(ch)) continue;
+    return true;
+  }
+  return false;
+}
+
+export const HF_TOKENS = ["page", "total", "date", "file"];
+
+/** Replaces {page}, {total}, {date} and {file}. Other braces stay as typed. */
+export function expandTokens(template, values) {
+  return String(template || "").replace(/\{(page|total|date|file)\}/gi, (_, k) => String(values[k.toLowerCase()] ?? ""));
+}
+
+/** The non-empty header and footer slots as { pos, template }, in drawing order. */
+export function hfSlots({ header = {}, footer = {} } = {}) {
+  const out = [];
+  for (const [row, vals] of [["top", header], ["bottom", footer]]) {
+    for (const col of ["left", "center", "right"]) {
+      const template = String(vals[col] || "").trim();
+      if (template) out.push({ pos: `${row}-${col}`, template });
+    }
+  }
+  return out;
+}
+
+// ---------- document info and bookmarks ----------
+
+/** Clamps outline levels so the first item is top level and none jumps more than one level deeper. */
+export function clampOutlineLevels(items) {
+  let prev = -1;
+  return items.map((it) => {
+    const level = Math.max(0, Math.min(prev + 1, Math.min(4, Math.floor(it.level) || 0)));
+    prev = level;
+    return { ...it, level };
+  });
+}
+
+/**
+ * Outline items for an export of `pages`. `outline` entries hold { id, title, pageId, level };
+ * entries whose page is not in the export are dropped, and the rest get a 0-based `page`.
+ */
+export function outlineForPages(outline, pages) {
+  const at = new Map(pages.map((p, i) => [p.id, i]));
+  return outline
+    .filter((o) => String(o.title || "").trim() && at.has(o.pageId))
+    .map((o) => ({ title: String(o.title).trim(), page: at.get(o.pageId), level: o.level || 0 }));
+}

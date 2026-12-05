@@ -21,6 +21,10 @@ import {
   visualRectToBox,
   visualToPage,
   wrapLines,
+  expandTokens,
+  hfSlots,
+  clampOutlineLevels,
+  needsUnicode,
 } from "./core.mjs";
 
 export function isEncryptedError(err) {
@@ -174,52 +178,15 @@ function drawVisualText(L, page, text, { font, size, color, opacity = 1, x, y, a
   page.drawText(text, { x: p.x, y: p.y, size, font, color, opacity, rotate: L.degrees(rot + angle) });
 }
 
-export async function stampNumbers(L, doc, { pos = "bottom-center", start = 1, format = "n", skipFirst = false, size = 11, color = "#333333", margin = 28 } = {}) {
-  const font = await doc.embedFont(L.StandardFonts.Helvetica);
-  const pages = doc.getPages();
-  const labels = pageNumberLabels(pages.length, { start, format, skipFirst });
-  const c = hexToRgb(color);
-  pages.forEach((page, i) => {
-    if (!labels[i]) return;
-    const { w, h } = pageFrame(page);
-    const tw = font.widthOfTextAtSize(labels[i], size);
-    const at = anchorPosition(pos, w, h, tw, size, margin);
-    drawVisualText(L, page, labels[i], { font, size, color: L.rgb(c.r, c.g, c.b), ...at });
-  });
-}
-
-/** `only` is a list of 0-based page indices, or null for every page. */
-export async function stampWatermark(L, doc, { text = "DRAFT", size = 60, opacity = 0.2, angle = 45, color = "#c45d3e", only = null } = {}) {
-  const font = await doc.embedFont(L.StandardFonts.HelveticaBold);
-  const t = safeText(font, text);
-  const c = hexToRgb(color);
-  const set = only ? new Set(only) : null;
-  doc.getPages().forEach((page, i) => {
-    if (set && !set.has(i)) return;
-    const { w, h } = pageFrame(page);
-    const tw = font.widthOfTextAtSize(t, size);
-    const th = font.heightAtSize(size, { descender: false });
-    const at = centeredOrigin(w / 2, h / 2, tw, th, angle);
-    drawVisualText(L, page, t, { font, size, color: L.rgb(c.r, c.g, c.b), opacity, angle, ...at });
-  });
-}
-
 /**
- * Overlay items use fractions of the visual page with a top-left origin:
- * { type: "text", x, y, w, h, text, size, color, font, bold, italic, align, background }
- * or { type: "image", x, y, w, h, png }.
- * `overlays` maps a 0-based page index to its items.
- * Pass `{ fontkit, fontFiles }` when any item uses an embedded font such as DejaVu.
+ * Returns an async fontFor({ font, bold, italic }) that embeds each font once.
+ * Pass `{ fontkit, fontFiles }` for embedded fonts such as DejaVu Sans.
  */
-export async function stampOverlays(L, doc, overlays, opts = {}) {
-  const { fontkit, fontFiles = {} } = opts;
-  const pages = doc.getPages();
-  const images = new Map();
+function fontCache(L, doc, { fontkit, fontFiles = {} } = {}) {
   const standard = {};
   const embedded = new Map();
   let registered = false;
-
-  async function fontFor(it) {
+  return async function fontFor(it) {
     const id = it.font && TEXT_FONTS[it.font] ? it.font : "helvetica";
     const spec = TEXT_FONTS[id];
     const bold = Boolean(it.bold && spec.bold);
@@ -241,7 +208,128 @@ export async function stampOverlays(L, doc, overlays, opts = {}) {
     const name = standardFontName(id, bold, italic);
     if (!standard[name]) standard[name] = await doc.embedFont(L.StandardFonts[name]);
     return standard[name];
+  };
+}
+
+export async function stampNumbers(L, doc, { pos = "bottom-center", start = 1, format = "n", skipFirst = false, size = 11, color = "#333333", margin = 28, font: fontId = "helvetica", ...fonts } = {}) {
+  const font = await fontCache(L, doc, fonts)({ font: fontId });
+  const pages = doc.getPages();
+  const labels = pageNumberLabels(pages.length, { start, format, skipFirst });
+  const c = hexToRgb(color);
+  pages.forEach((page, i) => {
+    if (!labels[i]) return;
+    const { w, h } = pageFrame(page);
+    const tw = font.widthOfTextAtSize(labels[i], size);
+    const at = anchorPosition(pos, w, h, tw, size, margin);
+    drawVisualText(L, page, labels[i], { font, size, color: L.rgb(c.r, c.g, c.b), ...at });
+  });
+}
+
+/** `only` is a list of 0-based page indices, or null for every page. */
+export async function stampWatermark(L, doc, { text = "DRAFT", size = 60, opacity = 0.2, angle = 45, color = "#c45d3e", only = null, font: fontId = "helvetica", ...fonts } = {}) {
+  const font = await fontCache(L, doc, fonts)({ font: fontId, bold: true });
+  const t = safeText(font, text);
+  const c = hexToRgb(color);
+  const set = only ? new Set(only) : null;
+  doc.getPages().forEach((page, i) => {
+    if (set && !set.has(i)) return;
+    const { w, h } = pageFrame(page);
+    const tw = font.widthOfTextAtSize(t, size);
+    const th = font.heightAtSize(size, { descender: false });
+    const at = centeredOrigin(w / 2, h / 2, tw, th, angle);
+    drawVisualText(L, page, t, { font, size, color: L.rgb(c.r, c.g, c.b), opacity, angle, ...at });
+  });
+}
+
+/**
+ * Draws header and footer text. `header` and `footer` hold { left, center, right } templates
+ * that may use {page}, {total}, {date} and {file}. `only` is a list of 0-based indices or null.
+ */
+export async function stampHeaderFooter(L, doc, { header, footer, size = 10, color = "#444444", margin = 28, font: fontId = "helvetica", skipFirst = false, only = null, date = "", file = "", ...fonts } = {}) {
+  const font = await fontCache(L, doc, fonts)({ font: fontId });
+  const slots = hfSlots({ header, footer });
+  const c = hexToRgb(color);
+  const set = only ? new Set(only) : null;
+  const pages = doc.getPages();
+  pages.forEach((page, i) => {
+    if ((skipFirst && i === 0) || (set && !set.has(i))) return;
+    const { w, h } = pageFrame(page);
+    for (const { pos, template } of slots) {
+      const text = safeText(font, expandTokens(template, { page: i + 1, total: pages.length, date, file }).replace(/\s+/g, " "));
+      const at = anchorPosition(pos, w, h, font.widthOfTextAtSize(text, size), size, margin);
+      drawVisualText(L, page, text, { font, size, color: L.rgb(c.r, c.g, c.b), ...at });
+    }
+  });
+}
+
+/**
+ * Sets the title, author, subject and keywords, and writes `outline` as clickable bookmarks.
+ * `outline` is [{ title, page (0-based), level }]. An empty outline removes bookmarks.
+ */
+export function applyDocInfo(L, doc, meta = {}, outline = []) {
+  const info = doc.context.lookup(doc.context.trailerInfo.Info);
+  const value = (k) => String(meta[k] || "").trim();
+  const put = (key, v, fn) => (v ? fn() : info?.delete(L.PDFName.of(key)));
+  put("Title", value("title"), () => doc.setTitle(value("title"), { showInWindowTitleBar: true }));
+  put("Author", value("author"), () => doc.setAuthor(value("author")));
+  put("Subject", value("subject"), () => doc.setSubject(value("subject")));
+  put("Keywords", value("keywords"), () => doc.setKeywords([value("keywords")]));
+  writeOutline(L, doc, outline);
+}
+
+function writeOutline(L, doc, outline) {
+  const ctx = doc.context;
+  const pages = doc.getPages();
+  const items = clampOutlineLevels(outline.filter((o) => pages[o.page]));
+  if (!items.length) {
+    doc.catalog.delete(L.PDFName.of("Outlines"));
+    return;
   }
+  const rootRef = ctx.nextRef();
+  const nodes = items.map((it) => ({ it, ref: ctx.nextRef(), kids: [], parent: null }));
+  const roots = [];
+  const stack = [];
+  for (const n of nodes) {
+    while (stack.length > n.it.level) stack.pop();
+    n.parent = stack[stack.length - 1] || null;
+    (n.parent ? n.parent.kids : roots).push(n);
+    stack.push(n);
+  }
+  const count = (n) => n.kids.reduce((s, k) => s + 1 + count(k), 0);
+  const link = (list, parentRef) =>
+    list.forEach((n, i) => {
+      const d = {
+        Title: L.PDFHexString.fromText(n.it.title),
+        Parent: parentRef,
+        Dest: [pages[n.it.page].ref, L.PDFName.of("XYZ"), null, null, null],
+      };
+      if (i > 0) d.Prev = list[i - 1].ref;
+      if (i < list.length - 1) d.Next = list[i + 1].ref;
+      if (n.kids.length) {
+        d.First = n.kids[0].ref;
+        d.Last = n.kids[n.kids.length - 1].ref;
+        d.Count = count(n);
+      }
+      ctx.assign(n.ref, ctx.obj(d));
+      link(n.kids, n.ref);
+    });
+  link(roots, rootRef);
+  ctx.assign(rootRef, ctx.obj({ Type: "Outlines", First: roots[0].ref, Last: roots[roots.length - 1].ref, Count: nodes.length }));
+  doc.catalog.set(L.PDFName.of("Outlines"), rootRef);
+  doc.catalog.set(L.PDFName.of("PageMode"), L.PDFName.of("UseOutlines"));
+}
+
+/**
+ * Overlay items use fractions of the visual page with a top-left origin:
+ * { type: "text", x, y, w, h, text, size, color, font, bold, italic, align, background }
+ * or { type: "image", x, y, w, h, png }.
+ * `overlays` maps a 0-based page index to its items.
+ * Pass `{ fontkit, fontFiles }` when any item uses an embedded font such as DejaVu.
+ */
+export async function stampOverlays(L, doc, overlays, opts = {}) {
+  const pages = doc.getPages();
+  const images = new Map();
+  const fontFor = fontCache(L, doc, opts);
 
   for (const [key, items] of Object.entries(overlays)) {
     const page = pages[Number(key)];
@@ -258,7 +346,8 @@ export async function stampOverlays(L, doc, overlays, opts = {}) {
         const p = visualToPage(rot, box, r.x, r.y);
         page.drawImage(img, { x: p.x, y: p.y, width: r.w, height: r.h, rotate: L.degrees(rot) });
       } else if (it.type === "ann") {
-        await drawAnnotation(L, page, it, { box, rot, vw, vh, font: await fontFor({ font: "helvetica" }) });
+        const uni = it.kind === "note" && needsUnicode(it.text) && opts.fontkit;
+        await drawAnnotation(L, page, it, { box, rot, vw, vh, font: await fontFor({ font: uni ? "dejavu" : "helvetica" }) });
       } else if (it.text) {
         const font = await fontFor(it);
         const size = it.size || 14;

@@ -430,3 +430,30 @@ h2 .help-btn { vertical-align: 0.12em; }
   #open { width: var(--tap); padding: 0; justify-content: center; }
   #open span { display: none; }
 }
+
+/* header, footer and bookmarks */
+.chips { display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.2rem; }
+.chip {
+  min-height: 2.1rem; padding: 0 0.85rem; border: 0; border-radius: 999px;
+  background: var(--fill); color: var(--ink); font-weight: 600; font-size: 0.85rem; cursor: pointer;
+}
+.chip:hover { background: var(--fill-hover); }
+.panel h3 { margin: 0.9rem 0 0.4rem; color: var(--muted); font-size: 0.85rem; font-weight: 650; }
+.hf-row { display: grid; grid-template-columns: 3.6rem 1fr; align-items: center; gap: 0.4rem; margin-top: 0.35rem; font-size: 0.85rem; font-weight: 600; color: var(--muted); }
+.bm-head { display: flex; align-items: center; justify-content: space-between; margin-top: 0.4rem; }
+.bm-head .btn { min-height: 2.2rem; padding: 0 0.9rem; }
+.bm-list { list-style: none; margin: 0.3rem 0 0; padding: 0; display: flex; flex-direction: column; gap: 0.5rem; }
+.bm { margin-left: calc(var(--lv, 0) * 0.6rem); padding: 0.5rem; border-radius: 16px; background: var(--fill); display: flex; flex-direction: column; gap: 0.4rem; }
+.bm > input { background: var(--surface); }
+.bm-row { display: flex; align-items: center; gap: 0.15rem; flex-wrap: wrap; }
+.bm-page { display: flex; align-items: center; gap: 0.35rem; margin-right: auto; font-size: 0.85rem; font-weight: 600; color: var(--muted); }
+.bm-page input { width: 3.6rem; min-height: 2.2rem; padding: 0.2rem 0.5rem; background: var(--surface); }
+.icon-btn {
+  display: inline-flex; align-items: center; justify-content: center; width: 2rem; height: 2rem; padding: 0;
+  border: 0; border-radius: 50%; background: transparent; color: var(--ink); cursor: pointer;
+}
+.icon-btn:hover:not(:disabled) { background: var(--surface); }
+.icon-btn:disabled { opacity: 0.3; cursor: default; }
+.icon-btn .ic { width: 1.05rem; height: 1.05rem; }
+.bm-btns { display: flex; margin-left: auto; }
+.pair.size-font { grid-template-columns: 5rem 1fr; }
