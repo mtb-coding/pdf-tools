@@ -6,6 +6,8 @@ Live: https://mtb-coding.github.io/pdf-tools/
 
 ## Tools
 
+Organize, Split, Text, Annotate, Sign and Compress are tabs. The other tools are in the More menu at the end of the tab row.
+
 - **Organize.** Open one or more PDFs. New files are added to the grid. Each page has a checkbox and, when more than one file is open, a tag for its source. Check pages across files, drag them into order, and use Export checked to save those pages as one PDF. Save exports every page. You can also type ranges such as `1-3, 5, 8-10` to check pages. Undo reverses page changes.
 - **Split.** Export the selected pages as one PDF, or split into one file per page, every N pages, or ranges such as `1-3, 5, 8-10`. Several files download as a zip.
 - **Images to PDF.** Add JPG or PNG images as pages. Page size can match the image, A4 or Letter, with a margin and orientation. iPhone HEIC photos work in Safari. Other browsers need them saved as JPG first.
@@ -17,6 +19,9 @@ Live: https://mtb-coding.github.io/pdf-tools/
 - **Sign.** Draw a signature or pick an image of one. Drag to move and resize, then apply. Use the Text tool for a name or date. Switching tools asks you to apply or discard unapplied work. A dot on Save means the document has unsaved changes.
 - **Forms.** Fill text, checkbox, dropdown and radio fields. Flatten makes the answers part of the page so they can't be changed.
 - **Compress.** Re-encode photos and scans inside the PDF as JPEG at Small, Balanced or High quality. The size before and after is shown. Images are replaced only when the result is at least 10% smaller.
+- **Redact.** Drag on a page to mark an area, or search for text to mark every match. Redact turns each marked page into an image with the marks filled in black, so the text, images and form fields underneath are removed from the file.
+- **Crop & size.** Drag on a page to choose the area to keep, then crop this page, all pages or the checked pages. Change the page size to Letter, A4, Legal or a custom size in inches, either scaling the content to fit or keeping its scale centered.
+- **Flatten.** Draw form fields and annotations from other apps into the page so they can't be edited. Links keep working.
 - **Print.** The print button sends every page in the grid, with applied edits, to the browser's print dialog. On iPhone and iPad it opens the share sheet instead.
 
 Numbers, watermarks, text, signatures and form answers are applied to the working document right away, so the grid shows the result and Undo can remove it.
@@ -25,6 +30,9 @@ Numbers, watermarks, text, signatures and form answers are applied to the workin
 
 - Compress handles 8-bit RGB and grayscale images stored as JPEG or uncompressed Flate data. CMYK, indexed, JPEG 2000, JBIG2 and predictor-encoded images are left as they are. Transparency masks are kept.
 - Annotations are drawn into the page, not added as PDF comment objects, so other apps can't edit them as comments.
+- Redacted pages become images at 150 dpi, so their text can no longer be selected or searched and their links stop working. Find cannot see text in scanned pages.
+- Cropping hides the rest of the page without deleting it. Use Redact to remove content.
+- Flatten leaves annotations that have no saved appearance as they are.
 
 - pdf-lib can't decrypt PDFs. A file that only has an owner password, which blocks editing, is opened as page images rendered by pdf.js. A file that needs a password to open asks for it and is opened the same way. Text in those pages can't be selected.
 - Fonts for numbers and watermarks are Helvetica, which covers Western European characters. Other characters become `?`.

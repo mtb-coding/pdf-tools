@@ -453,6 +453,7 @@ function render() {
   $("#editor").hidden = !editing;
   $("#editor").classList.toggle("text-mode", state.tool === "text");
   $("#editor").classList.toggle("ann-mode", state.tool === "annotate");
+  $("#editor").classList.toggle("draw-mode", Boolean(BOX_TOOLS[state.tool]));
   renderGrid();
   updateSplitInfo();
   if (editing) renderEditor();
@@ -463,9 +464,17 @@ function render() {
 
 function setTool(tool) {
   state.tool = tool;
-  for (const b of $$(".tools button")) b.setAttribute("aria-selected", String(b.dataset.tool === tool));
+  for (const b of $$(".tools > [data-tool]")) b.setAttribute("aria-selected", String(b.dataset.tool === tool));
+  for (const b of $$("[data-tool]", moreMenu)) b.setAttribute("aria-checked", String(b.dataset.tool === tool));
+  const picked = C.isMenuTool(tool) && $(`[data-tool="${tool}"]`, moreMenu);
+  moreBtn.classList.toggle("on", Boolean(picked));
+  moreBtn.innerHTML = picked
+    ? `${$("svg", picked).outerHTML}<span class="lbl-full">${esc(picked.textContent)}</span><span class="lbl-short">${esc(picked.dataset.short)}</span>`
+    : `${icon("more")}<span>More</span>`;
+  moreBtn.setAttribute("aria-label", picked ? `More tools, ${picked.textContent} open` : "More tools");
   for (const s of $$("[data-panel]")) s.hidden = s.dataset.panel !== tool;
   if (tool === "compress") $("#cmp-result").textContent = "";
+  if (tool === "flatten") $("#fl-info").textContent = "";
   if (OVERLAY_TOOLS[tool]) {
     const first = selectedIndices()[0];
     if (first !== undefined) state.signIndex = first;
@@ -473,13 +482,20 @@ function setTool(tool) {
   render();
 }
 
+const moreBtn = $("#more-btn");
+const moreMenu = $("#more-menu");
+
 // Tools that use the page editor, and the overlay type each one owns.
-const OVERLAY_TOOLS = { text: "text", annotate: "ann", sign: "image" };
+const OVERLAY_TOOLS = { text: "text", annotate: "ann", sign: "image", redact: "redact", crop: "crop" };
+// Editor tools whose marks are plain boxes drawn by dragging.
+const BOX_TOOLS = { redact: "redact", crop: "crop" };
 const PENDING_BODY = {
   text: "You have text that hasn't been applied yet.",
   annotate: "You have marks that haven't been applied yet.",
   sign: "You have a signature that hasn't been applied yet.",
   forms: "You have form answers that haven't been applied yet.",
+  redact: "You have areas marked for redaction that haven't been applied yet.",
+  crop: "You have a crop area that hasn't been applied yet.",
 };
 
 function pendingKind() {
@@ -536,7 +552,7 @@ async function requestTool(tool) {
     ]);
     if (choice === "cancel") return;
     if (choice === "apply") {
-      const job = { text: doText, annotate: doAnnotate, sign: doSign, forms: doForms }[kind];
+      const job = { text: doText, annotate: doAnnotate, sign: doSign, forms: doForms, redact: doRedact, crop: doCrop }[kind];
       await run(kind === "forms" ? "Filling form" : "Applying", job);
       if (pendingKind()) return;
     } else if (kind === "forms") {
@@ -1008,7 +1024,7 @@ function renderOverlays() {
   layer.innerHTML = "";
   for (const it of itemsFor(p).filter((o) => o.type === kind)) {
     const el = document.createElement("div");
-    const extra = it.type === "image" ? " img" : it.type === "ann" ? ` ann${it.kind === "note" ? " note" : ""}` : "";
+    const extra = it.type === "image" ? " img" : it.type === "ann" ? ` ann${it.kind === "note" ? " note" : ""}` : BOX_TOOLS[it.type] ? ` box ${it.type}` : "";
     el.className = `ov${extra}${it.id === activeOv ? " on" : ""}`;
     el.dataset.oid = it.id;
     el.style.left = `${it.x * 100}%`;
@@ -1017,6 +1033,8 @@ function renderOverlays() {
     if (it.type === "image") {
       el.style.height = `${it.h * 100}%`;
       el.innerHTML = `<img src="${it.url}" alt="">`;
+    } else if (BOX_TOOLS[it.type]) {
+      el.style.height = `${it.h * 100}%`;
     } else if (it.type === "ann" && it.kind !== "note") {
       el.style.height = `${it.h * 100}%`;
       el.innerHTML = markSvg(it);
@@ -1100,14 +1118,44 @@ function layerPoint(e) {
 }
 
 let markDraw = null;
+
+/** The drag kind for the current tool, or null when a drag should not draw. */
+function drawKind() {
+  if (BOX_TOOLS[state.tool]) return state.tool;
+  if (state.tool === "annotate" && markKind() !== "note") return markKind();
+  return null;
+}
+
+function dragBox(pts) {
+  const [x0, y0] = pts[0];
+  const [x1, y1] = pts[pts.length - 1];
+  const b = { x: Math.min(x0, x1), y: Math.min(y0, y1), w: Math.abs(x1 - x0), h: Math.abs(y1 - y0) };
+  return b.w >= 0.01 && b.h >= 0.01 ? b : null;
+}
+
+function addBox(type, b) {
+  const list = itemsFor(currentPage());
+  if (type === "crop") for (let i = list.length - 1; i >= 0; i--) if (list[i].type === "crop") list.splice(i, 1);
+  const it = { id: uid("o"), type, ...b };
+  list.push(it);
+  activeOv = it.id;
+  renderOverlays();
+}
+
 function drawPreview() {
-  const item = C.annFromDrag(markDraw.kind, markDraw.pts, pageFrame.vw / pageFrame.vh);
   let svg = $(".ann-preview", layer);
   if (!svg) {
     layer.insertAdjacentHTML("beforeend", `<svg class="ann-preview" preserveAspectRatio="none"></svg>`);
     svg = $(".ann-preview", layer);
   }
   svg.setAttribute("viewBox", `0 0 ${pageFrame.vw} ${pageFrame.vh}`);
+  if (BOX_TOOLS[markDraw.kind]) {
+    const b = dragBox(markDraw.pts);
+    const { vw, vh } = pageFrame;
+    svg.innerHTML = b ? `<rect class="pv-${markDraw.kind}" x="${b.x * vw}" y="${b.y * vh}" width="${b.w * vw}" height="${b.h * vh}"/>` : "";
+    return;
+  }
+  const item = C.annFromDrag(markDraw.kind, markDraw.pts, pageFrame.vw / pageFrame.vh);
   const it = item && { ...item, color: markColor(markDraw.kind), width: Number($("#ann-width").value) || 3 };
   svg.innerHTML = it ? C.annPaths(it, pageFrame.vw, pageFrame.vh).map((pa) => pathMarkup(pa, it)).join("") : "";
 }
@@ -1204,10 +1252,11 @@ let ovDrag = null;
 let tapStart = null;
 layer.addEventListener("pointerdown", (e) => {
   const el = e.target.closest(".ov");
-  if (!el && state.tool === "annotate" && markKind() !== "note" && e.button <= 0) {
+  const kind = !el && e.button <= 0 && drawKind();
+  if (kind) {
     if (activeOv) selectOv(null);
     e.preventDefault();
-    markDraw = { kind: markKind(), pts: [layerPoint(e)], id: e.pointerId };
+    markDraw = { kind, pts: [layerPoint(e)], id: e.pointerId };
     layer.setPointerCapture(e.pointerId);
     return;
   }
@@ -1246,7 +1295,7 @@ layer.addEventListener("pointermove", (e) => {
   const dx = (e.clientX - ovDrag.x0) / rect.width;
   const dy = (e.clientY - ovDrag.y0) / rect.height;
   if (ovDrag.resize) {
-    const w = Math.max(0.08, Math.min(1 - it.x, ovDrag.ow + dx));
+    const w = Math.max(BOX_TOOLS[it.type] ? 0.01 : 0.08, Math.min(1 - it.x, ovDrag.ow + dx));
     it.w = w;
     el.style.width = `${it.w * 100}%`;
     if (it.type === "image") {
@@ -1256,6 +1305,9 @@ layer.addEventListener("pointermove", (e) => {
       it.h = Math.max(0.01, Math.min(1 - it.y, ovDrag.oh + dy));
       el.style.height = `${it.h * 100}%`;
       el.querySelector("svg").outerHTML = markSvg(it);
+    } else if (BOX_TOOLS[it.type]) {
+      it.h = Math.max(0.01, Math.min(1 - it.y, ovDrag.oh + dy));
+      el.style.height = `${it.h * 100}%`;
     }
   } else {
     const w = el.offsetWidth / rect.width;
@@ -1272,6 +1324,12 @@ layer.addEventListener("pointerup", (e) => {
     const { kind, pts } = markDraw;
     markDraw = null;
     $(".ann-preview", layer)?.remove();
+    if (BOX_TOOLS[kind]) {
+      const b = dragBox(pts);
+      if (b) addBox(kind, b);
+      else if (activeOv) selectOv(null);
+      return;
+    }
     const item = C.annFromDrag(kind, pts, pageFrame.vw / pageFrame.vh);
     if (item) addMark(item);
     return;
@@ -1364,6 +1422,190 @@ async function applyOverlays(type) {
   activeOv = null;
   render();
   return "Added to the PDF";
+}
+
+// ---------- more menu ----------
+
+function openMore(focus) {
+  moreMenu.hidden = false;
+  moreBtn.setAttribute("aria-expanded", "true");
+  if (focus) (moreMenu.querySelector('[aria-checked="true"]') || moreMenu.querySelector("button")).focus();
+}
+
+function closeMore(focusBtn) {
+  if (moreMenu.hidden) return;
+  moreMenu.hidden = true;
+  moreBtn.setAttribute("aria-expanded", "false");
+  if (focusBtn) moreBtn.focus();
+}
+
+moreBtn.addEventListener("click", () => (moreMenu.hidden ? openMore(false) : closeMore(false)));
+moreBtn.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    openMore(true);
+  }
+});
+moreMenu.addEventListener("keydown", (e) => {
+  const items = $$("button", moreMenu);
+  const i = items.indexOf(document.activeElement);
+  const go = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: items.length - 1 }[e.key];
+  if (go !== undefined) {
+    e.preventDefault();
+    items[(go + items.length) % items.length].focus();
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    closeMore(true);
+  } else if (e.key === "Tab") {
+    closeMore(false);
+  }
+});
+document.addEventListener("pointerdown", (e) => {
+  if (!e.target.closest(".more")) closeMore(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !moreMenu.hidden) closeMore(true);
+});
+
+// ---------- redact, crop and resize, flatten ----------
+
+/** Marks every match of the search text as a redaction box. */
+async function findRedactions() {
+  needPages();
+  const q = $("#rd-find").value.trim();
+  if (!q) throw userError("Type text to find.");
+  let hits = 0;
+  let pagesHit = 0;
+  let first = -1;
+  for (let i = 0; i < state.pages.length; i++) {
+    const p = state.pages[i];
+    const page = await state.files.get(p.src).pjs.getPage(p.index + 1);
+    const vp = page.getViewport({ scale: 1, rotation: (page.rotate + p.rot) % 360 });
+    const list = itemsFor(p);
+    let found = 0;
+    for (const item of (await page.getTextContent()).items) {
+      for (const quad of C.textMatchQuads(item, q)) {
+        const b = C.fractionBox(quad.map(([x, y]) => vp.convertToViewportPoint(x, y)), vp.width, vp.height);
+        const dup = list.some((o) => o.type === "redact" && Math.abs(o.x - b.x) < 0.002 && Math.abs(o.y - b.y) < 0.002 && Math.abs(o.w - b.w) < 0.002);
+        if (!dup) list.push({ id: uid("o"), type: "redact", ...b });
+        found++;
+      }
+    }
+    if (found) {
+      hits += found;
+      pagesHit++;
+      if (first < 0) first = i;
+    }
+  }
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : word.endsWith("ch") ? "es" : "s"}`;
+  $("#rd-info").textContent = hits ? `Found ${plural(hits, "match")} on ${plural(pagesHit, "page")}.` : "No matches were found.";
+  if (first >= 0) {
+    state.signIndex = first;
+    activeOv = null;
+    render();
+  }
+  return hits ? `Found ${plural(hits, "match")}` : "No matches";
+}
+
+/** Turns each page with redaction boxes into an image with the boxes burned in. */
+async function doRedact() {
+  needPages();
+  const marks = {};
+  state.pages.forEach((p, i) => {
+    const boxes = (state.overlays.get(p.id) || []).filter((o) => o.type === "redact");
+    if (boxes.length) marks[i] = boxes;
+  });
+  const count = Object.keys(marks).length;
+  if (!count) throw userError("Mark an area first.");
+  const doc = await ops.assemble(L, getBytes, state.pages);
+  const task = pdfjs.getDocument({ data: await doc.save(), ...PDFJS_OPTS });
+  const images = {};
+  try {
+    const pdf = await task.promise;
+    for (const [i, boxes] of Object.entries(marks)) {
+      const page = await pdf.getPage(Number(i) + 1);
+      const base = page.getViewport({ scale: 1, rotation: page.rotate });
+      const scale = Math.min(150 / 72, 3200 / Math.max(base.width, base.height));
+      const vp = page.getViewport({ scale, rotation: page.rotate });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.ceil(vp.width);
+      canvas.height = Math.ceil(vp.height);
+      await page.render({ canvas, viewport: vp, annotationMode: pdfjs.AnnotationMode.ENABLE }).promise;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "#000";
+      for (const b of boxes) {
+        const x = Math.floor(b.x * canvas.width);
+        const y = Math.floor(b.y * canvas.height);
+        ctx.fillRect(x, y, Math.ceil((b.x + b.w) * canvas.width) - x + 1, Math.ceil((b.y + b.h) * canvas.height) - y + 1);
+      }
+      images[i] = { bytes: await canvasToBytes(canvas, "image/jpeg", 0.9), type: "jpg", w: base.width, h: base.height };
+      canvas.width = canvas.height = 0;
+    }
+  } finally {
+    await task.destroy();
+  }
+  await ops.replaceWithImages(L, doc, images);
+  state.overlays = C.clearOverlaysOfType(state.overlays, "redact");
+  activeOv = null;
+  await swapIn(await doc.save());
+  $("#rd-info").textContent = "";
+  return `Redacted ${count} page${count === 1 ? "" : "s"}`;
+}
+
+function pageScope(name) {
+  const scope = radio(name);
+  const idx = scope === "checked" ? selectedIndices() : scope === "page" ? [state.signIndex] : state.pages.map((_, i) => i);
+  if (!idx.length) throw userError("Check pages first.");
+  return idx;
+}
+
+async function doCrop() {
+  needPages();
+  const box = itemsFor(currentPage()).find((o) => o.type === "crop");
+  if (!box) throw userError("Drag on the page to choose an area.");
+  const rects = {};
+  for (const i of pageScope("crop-pages")) rects[i] = { x: box.x, y: box.y, w: box.w, h: box.h };
+  state.overlays = C.clearOverlaysOfType(state.overlays, "crop");
+  activeOv = null;
+  await bake((doc) => ops.cropPages(L, doc, rects));
+  return "Cropped";
+}
+
+async function doResize() {
+  needPages();
+  const idx = pageScope("rs-pages");
+  const preset = $("#rs-size").value;
+  const custom = { w: $("#rs-w").value, h: $("#rs-h").value };
+  if (preset === "custom" && !C.targetSize("custom", 1, 1, custom)) throw userError("Enter a width and height from 1 to 200 inches.");
+  const mode = radio("rs-mode") || "fit";
+  await bake((doc) => {
+    const pages = doc.getPages();
+    for (const i of idx) {
+      const v = C.visualSize(pages[i].getRotation().angle, pages[i].getCropBox());
+      ops.resizePages(L, doc, [i], { ...C.targetSize(preset, v.w, v.h, custom), mode });
+    }
+  });
+  return "Page size changed";
+}
+
+async function doFlatten() {
+  needPages();
+  const forms = $("#fl-forms").checked;
+  const annots = $("#fl-annots").checked;
+  if (!forms && !annots) throw userError("Choose what to flatten.");
+  const doc = await ops.assemble(L, getBytes, state.pages);
+  const r = ops.flattenDoc(L, doc, { forms, annots });
+  if (!r.annots && !r.fields) {
+    $("#fl-info").textContent = "There was nothing to flatten.";
+    return "Nothing to flatten";
+  }
+  await swapIn(await doc.save());
+  const parts = [];
+  if (r.fields) parts.push(`${r.fields} form field${r.fields === 1 ? "" : "s"}`);
+  if (r.annots) parts.push(`${r.annots} annotation${r.annots === 1 ? "" : "s"}`);
+  const kept = r.kept ? ` ${r.kept} annotation${r.kept === 1 ? " has" : "s have"} no saved appearance and ${r.kept === 1 ? "was" : "were"} kept.` : "";
+  $("#fl-info").textContent = `Flattened ${parts.join(" and ")}.${kept}`;
+  return "Flattened";
 }
 
 const doText = () => applyOverlays("text");
@@ -1607,7 +1849,21 @@ $("#sel-none").addEventListener("click", () => {
   render();
 });
 for (const b of $$("[data-act]")) b.addEventListener("click", () => act(b.dataset.act));
-for (const b of $$(".tools button")) b.addEventListener("click", () => requestTool(b.dataset.tool));
+for (const b of $$(".tools [data-tool]")) {
+  b.addEventListener("click", () => {
+    closeMore(false);
+    requestTool(b.dataset.tool);
+  });
+}
+$("#rd-find-go").addEventListener("click", () => run("Finding", findRedactions));
+$("#rd-find").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") run("Finding", findRedactions);
+});
+$("#rd-go").addEventListener("click", () => run("Redacting", doRedact));
+$("#crop-go").addEventListener("click", () => run("Cropping", doCrop));
+$("#rs-go").addEventListener("click", () => run("Resizing", doResize));
+$("#rs-size").addEventListener("change", () => ($("#rs-custom").hidden = $("#rs-size").value !== "custom"));
+$("#fl-go").addEventListener("click", () => run("Flattening", doFlatten));
 $("#export-checked").addEventListener("click", () => run("Saving", doExportChecked));
 $("#sel-export").addEventListener("click", () => run("Saving", doExportChecked));
 $("#sel-check").addEventListener("click", applySelRanges);

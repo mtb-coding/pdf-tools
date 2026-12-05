@@ -644,3 +644,128 @@ export function annPaths(it, vw, vh) {
       return [];
   }
 }
+
+// ---------- redact ----------
+
+/**
+ * Quads in PDF user space covering each case-insensitive match of `query`
+ * inside a pdf.js text item. Character positions are estimated from the
+ * item width, so a box can be slightly wider than the match.
+ */
+export function textMatchQuads(item, query) {
+  const q = String(query || "").toLowerCase();
+  const str = String(item.str || "");
+  if (!q || !str) return [];
+  const [a, b, c, d, e, f] = item.transform;
+  const len = Math.hypot(a, b) || 1;
+  const ux = a / len;
+  const uy = b / len;
+  const size = Math.hypot(c, d) || item.height || len;
+  const nx = -uy;
+  const ny = ux;
+  const lower = str.toLowerCase();
+  const out = [];
+  for (let i = lower.indexOf(q); i >= 0; i = lower.indexOf(q, i + q.length)) {
+    const s0 = (item.width * i) / str.length;
+    const s1 = (item.width * (i + q.length)) / str.length;
+    const pad = size * 0.05;
+    const lo = -0.25 * size;
+    const hi = 0.95 * size;
+    const at = (s, t) => [e + ux * s + nx * t, f + uy * s + ny * t];
+    out.push([at(s0 - pad, lo), at(s1 + pad, lo), at(s1 + pad, hi), at(s0 - pad, hi)]);
+  }
+  return out;
+}
+
+/** Bounding box of points as page fractions, clamped to the page. */
+export function fractionBox(points, vw, vh) {
+  const xs = points.map((p) => p[0] / vw);
+  const ys = points.map((p) => p[1] / vh);
+  const x = Math.max(0, Math.min(...xs));
+  const y = Math.max(0, Math.min(...ys));
+  return { x, y, w: Math.min(1, Math.max(...xs)) - x, h: Math.min(1, Math.max(...ys)) - y };
+}
+
+// ---------- crop and resize ----------
+
+/** A rectangle given as visual page fractions (top-left origin) in PDF user space. */
+export function visualRectToBox(rot, box, f) {
+  const { w: vw, h: vh } = visualSize(rot, box);
+  const p0 = visualToPage(rot, box, f.x * vw, vh - (f.y + f.h) * vh);
+  const p1 = visualToPage(rot, box, (f.x + f.w) * vw, vh - f.y * vh);
+  const x = Math.min(p0.x, p1.x);
+  const y = Math.min(p0.y, p1.y);
+  return { x, y, width: Math.abs(p1.x - p0.x), height: Math.abs(p1.y - p0.y) };
+}
+
+export const PAGE_PRESETS = {
+  letter: [612, 792],
+  a4: [595.28, 841.89],
+  legal: [612, 1008],
+};
+
+/**
+ * Visual target size in points. Presets follow the page's orientation.
+ * Custom sizes are inches and are used as given.
+ */
+export function targetSize(preset, vw, vh, custom = {}) {
+  if (preset === "custom") {
+    const w = Number(custom.w) * 72;
+    const h = Number(custom.h) * 72;
+    if (!(w >= 72 && h >= 72 && w <= 14400 && h <= 14400)) return null;
+    return { w, h };
+  }
+  const [pw, ph] = PAGE_PRESETS[preset] || PAGE_PRESETS.letter;
+  return vw > vh ? { w: ph, h: pw } : { w: pw, h: ph };
+}
+
+/**
+ * How to move a page's content onto a new page of visual size W x H.
+ * Returns the new unrotated media size and the matrix [s, 0, 0, s, tx, ty].
+ * "fit" scales the crop box to fit and centers it. "center" keeps the scale.
+ */
+export function resizePlan(rot, box, W, H, mode = "fit") {
+  const r = normRot(rot);
+  const mw = r === 90 || r === 270 ? H : W;
+  const mh = r === 90 || r === 270 ? W : H;
+  const s = mode === "fit" ? Math.min(mw / box.width, mh / box.height) : 1;
+  const tx = (mw - box.width * s) / 2 - box.x * s;
+  const ty = (mh - box.height * s) / 2 - box.y * s;
+  return { mw, mh, s, tx, ty };
+}
+
+// ---------- flatten ----------
+
+/**
+ * The matrix that paints an appearance stream into an annotation's Rect,
+ * following PDF 32000-1 section 12.5.5. The form's own Matrix is applied by Do.
+ */
+export function apMatrix(bbox, matrix, rect) {
+  const [a, b, c, d, e, f] = matrix || [1, 0, 0, 1, 0, 0];
+  const corners = [
+    [bbox[0], bbox[1]],
+    [bbox[2], bbox[1]],
+    [bbox[2], bbox[3]],
+    [bbox[0], bbox[3]],
+  ].map(([x, y]) => [a * x + c * y + e, b * x + d * y + f]);
+  const bx0 = Math.min(...corners.map((p) => p[0]));
+  const by0 = Math.min(...corners.map((p) => p[1]));
+  const bx1 = Math.max(...corners.map((p) => p[0]));
+  const by1 = Math.max(...corners.map((p) => p[1]));
+  const rx0 = Math.min(rect[0], rect[2]);
+  const ry0 = Math.min(rect[1], rect[3]);
+  const rx1 = Math.max(rect[0], rect[2]);
+  const ry1 = Math.max(rect[1], rect[3]);
+  const sx = bx1 > bx0 ? (rx1 - rx0) / (bx1 - bx0) : 1;
+  const sy = by1 > by0 ? (ry1 - ry0) / (by1 - by0) : 1;
+  return [sx, 0, 0, sy, rx0 - bx0 * sx, ry0 - by0 * sy];
+}
+
+// ---------- tool menu ----------
+
+/** Tools shown as tabs. Every other tool, including new ones, goes in the More menu. */
+export const MAIN_TOOLS = ["organize", "split", "text", "annotate", "sign", "compress"];
+
+export function isMenuTool(tool) {
+  return !MAIN_TOOLS.includes(tool);
+}

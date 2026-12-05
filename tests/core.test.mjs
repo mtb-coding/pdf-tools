@@ -271,3 +271,49 @@ test("arrowHead and annPaths produce the expected geometry", () => {
   assert.ok(el.pts.every(([x, y]) => Math.abs(Math.hypot(x - 25, y - 25) - 25) < 1e-6));
   assert.equal(C.hasPendingOverlays(new Map([["p", [{ type: "ann", kind: "pen" }]]]), "ann"), true);
 });
+
+test("textMatchQuads finds each match inside a text item", () => {
+  const item = { str: "Total due: 40, due today", transform: [12, 0, 0, 12, 100, 500], width: 240, height: 12 };
+  const quads = C.textMatchQuads(item, "DUE");
+  assert.equal(quads.length, 2);
+  const xs = quads[0].map((p) => p[0]);
+  assert.ok(Math.min(...xs) < 160 && Math.max(...xs) > 180, "first match spans the word " + xs);
+  const ys = quads[0].map((p) => p[1]);
+  assert.ok(Math.min(...ys) < 500 && Math.max(...ys) > 509, "box covers ascenders and descenders");
+  assert.deepEqual(C.textMatchQuads(item, "zzz"), []);
+  assert.deepEqual(C.fractionBox([[10, 20], [60, 40]], 100, 200), { x: 0.1, y: 0.1, w: 0.5, h: 0.1 });
+});
+
+test("visualRectToBox maps visual fractions to user space for rotated pages", () => {
+  const box = { x: 0, y: 0, width: 600, height: 800 };
+  assert.deepEqual(C.visualRectToBox(0, box, { x: 0.1, y: 0.1, w: 0.5, h: 0.25 }), { x: 60, y: 520, width: 300, height: 200 });
+  const r = C.visualRectToBox(90, box, { x: 0, y: 0, w: 0.5, h: 0.5 });
+  assert.deepEqual([r.width, r.height], [300, 400]);
+  assert.deepEqual(C.visualRectToBox(0, { x: 50, y: 50, width: 600, height: 800 }, { x: 0, y: 0, w: 1, h: 1 }), { x: 50, y: 50, width: 600, height: 800 });
+});
+
+test("targetSize and resizePlan fit and center content", () => {
+  assert.deepEqual(C.targetSize("a4", 612, 792), { w: 595.28, h: 841.89 });
+  assert.deepEqual(C.targetSize("letter", 792, 612), { w: 792, h: 612 });
+  assert.deepEqual(C.targetSize("custom", 1, 1, { w: 5, h: 7 }), { w: 360, h: 504 });
+  assert.equal(C.targetSize("custom", 1, 1, { w: 0, h: 7 }), null);
+  const fit = C.resizePlan(0, { x: 0, y: 0, width: 612, height: 792 }, 612, 1008, "fit");
+  assert.deepEqual([fit.s, fit.ty], [1, 108]);
+  const center = C.resizePlan(0, { x: 10, y: 0, width: 300, height: 300 }, 600, 600, "center");
+  assert.deepEqual([center.s, center.tx, center.ty], [1, 140, 150]);
+  const rot = C.resizePlan(90, { x: 0, y: 0, width: 612, height: 792 }, 1008, 612, "fit");
+  assert.deepEqual([rot.mw, rot.mh], [612, 1008]);
+});
+
+test("apMatrix maps an appearance box onto the annotation rect", () => {
+  assert.deepEqual(C.apMatrix([0, 0, 100, 50], null, [200, 300, 300, 350]), [1, 0, 0, 1, 200, 300]);
+  assert.deepEqual(C.apMatrix([0, 0, 10, 10], [1, 0, 0, 1, 0, 0], [0, 0, 20, 40]), [2, 0, 0, 4, 0, 0]);
+  assert.deepEqual(C.apMatrix([0, 0, 10, 20], [0, 1, -1, 0, 0, 0], [0, 0, 20, 10]), [1, 0, 0, 1, 20, 0]);
+});
+
+test("toolGroups keeps the main tabs and moves the rest to the menu", () => {
+  assert.deepEqual(C.MAIN_TOOLS, ["organize", "split", "text", "annotate", "sign", "compress"]);
+  assert.equal(C.isMenuTool("redact"), true);
+  assert.equal(C.isMenuTool("text"), false);
+  assert.equal(C.isMenuTool("some-future-tool"), true);
+});

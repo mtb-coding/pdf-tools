@@ -270,3 +270,69 @@ test("compressImages re-encodes eligible images and leaves others alone", async 
   assert.equal(im1.contents.length, 900);
   assert.equal(xo.lookup(L.PDFName.of("Im2")).dict.lookup(L.PDFName.of("ImageMask")), L.PDFBool.True);
 });
+
+test("redacted pages become images with no text or fields left", async () => {
+  const doc = await L.PDFDocument.load(await sample(3));
+  const field = doc.getForm().createTextField("secret");
+  field.setText("Hidden value");
+  field.addToPage(doc.getPage(1), { x: 50, y: 600, width: 200, height: 24 });
+  doc.getPage(1).setRotation(L.degrees(90));
+  await ops.replaceWithImages(L, doc, { 1: { bytes: PNG, type: "png", w: 800, h: 600 } });
+  const bytes = await doc.save({ useObjectStreams: false });
+  const t = await pageTexts(bytes);
+  assert.deepEqual(t.map((p) => p.text), ["Page1", "", "Page3"]);
+  assert.equal(t[1].rotate, 0);
+  const back = await L.PDFDocument.load(bytes);
+  assert.deepEqual(back.getPage(1).getSize(), { width: 800, height: 600 });
+  assert.equal(back.getForm().getFields().length, 0);
+  const raw = [];
+  for (const [, obj] of back.context.enumerateIndirectObjects()) {
+    if (obj instanceof L.PDFRawStream) {
+      try { raw.push(new TextDecoder("latin1").decode(L.decodePDFRawStream(obj).decode())); } catch { raw.push(""); }
+    } else raw.push(obj.toString());
+  }
+  const all = raw.join("\n").toUpperCase();
+  const has = (s) => all.includes(s.toUpperCase()) || all.includes(Buffer.from(s, "latin1").toString("hex").toUpperCase());
+  assert.ok(has("Page1"), "decoding works");
+  assert.ok(!has("Page2") && !has("Hidden value"), "redacted text is gone from every object");
+});
+
+test("crop sets the crop box and resize moves content onto the new size", async () => {
+  const doc = await L.PDFDocument.load(await sample(2));
+  ops.cropPages(L, doc, { 0: { x: 0, y: 0, w: 0.5, h: 0.25 } });
+  ops.resizePages(L, doc, [1], { w: 612, h: 792, mode: "fit" });
+  const bytes = await doc.save();
+  const task = pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 });
+  const pdf = await task.promise;
+  assert.deepEqual((await pdf.getPage(1)).view, [0, 600, 300, 800]);
+  const p2 = await pdf.getPage(2);
+  assert.deepEqual(p2.view, [0, 0, 612, 792]);
+  const item = (await p2.getTextContent()).items.find((i) => i.str === "Page2");
+  const s = 792 / 800;
+  assert.ok(Math.abs(item.transform[4] - (50 * s + (612 - 600 * s) / 2)) < 0.5, "x scaled and centered " + item.transform[4]);
+  assert.ok(Math.abs(item.transform[5] - 700 * s) < 0.5, "y scaled " + item.transform[5]);
+  await task.destroy();
+});
+
+test("flatten draws annotation appearances into the page and keeps links", async () => {
+  const doc = await L.PDFDocument.load(await sample(1));
+  const page = doc.getPage(0);
+  const ctx = doc.context;
+  const ap = ctx.register(ctx.stream("1 0 0 rg 0 0 100 50 re f", { Type: "XObject", Subtype: "Form", BBox: [0, 0, 100, 50] }));
+  const square = ctx.register(ctx.obj({ Type: "Annot", Subtype: "Square", Rect: [100, 100, 200, 150], AP: { N: ap } }));
+  const link = ctx.register(ctx.obj({ Type: "Annot", Subtype: "Link", Rect: [10, 10, 50, 30], Border: [0, 0, 0] }));
+  const noAp = ctx.register(ctx.obj({ Type: "Annot", Subtype: "Text", Rect: [300, 300, 320, 320], Contents: L.PDFString.of("hi") }));
+  page.node.set(L.PDFName.of("Annots"), ctx.obj([square, link, noAp]));
+  const tf = doc.getForm().createTextField("name");
+  tf.setText("Ada");
+  tf.addToPage(page, { x: 50, y: 400, width: 200, height: 24 });
+  assert.deepEqual(ops.flattenDoc(L, doc, { forms: true, annots: true }), { annots: 1, kept: 1, fields: 1 });
+  const bytes = await doc.save();
+  const task = pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 });
+  const pg = await (await task.promise).getPage(1);
+  assert.deepEqual((await pg.getAnnotations()).map((a) => a.subtype).sort(), ["Link", "Text"]);
+  assert.ok((await pg.getOperatorList()).fnArray.includes(pdfjs.OPS.paintFormXObjectBegin));
+  assert.match((await pg.getTextContent()).items.map((i) => i.str).join(" "), /Ada/);
+  await task.destroy();
+  assert.equal((await L.PDFDocument.load(bytes)).getForm().getFields().length, 0);
+});

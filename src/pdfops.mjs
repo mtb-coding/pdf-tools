@@ -4,6 +4,7 @@ import { unzlibSync } from "../vendor/fflate/fflate.mjs";
 import {
   anchorPosition,
   annPaths,
+  apMatrix,
   centeredOrigin,
   embeddedFontFile,
   fitImage,
@@ -12,10 +13,12 @@ import {
   normRot,
   overlayRect,
   pageNumberLabels,
+  resizePlan,
   standardFontName,
   TEXT_FONTS,
   textBoxHeight,
   visualSize,
+  visualRectToBox,
   visualToPage,
   wrapLines,
 } from "./core.mjs";
@@ -489,4 +492,212 @@ export async function splitDoc(L, doc, groups) {
     parts.push(await part.save());
   }
   return parts;
+}
+
+// ---------- redact ----------
+
+function annotRefs(page) {
+  const annots = page.node.Annots();
+  return new Set(annots ? annots.asArray().map(String) : []);
+}
+
+/** Removes form fields whose widgets are all on `page`, so no field points at a deleted page. */
+function removeFieldsOn(L, doc, page) {
+  let form;
+  try {
+    form = doc.getForm();
+  } catch {
+    return;
+  }
+  const onPage = annotRefs(page);
+  if (!onPage.size) return;
+  for (const field of form.getFields()) {
+    const refs = field.acroField.getWidgets().map((w) => String(doc.context.getObjectRef(w.dict)));
+    if (refs.length && refs.every((r) => onPage.has(r))) {
+      try {
+        form.removeField(field);
+      } catch {
+        // A field pdf-lib cannot remove is left in place.
+      }
+    }
+  }
+}
+
+/**
+ * Replaces pages with flat images. `images` maps a 0-based index to
+ * { bytes, type: "jpg" | "png", w, h }, where w x h is the visual page size.
+ * Nothing from the old page survives: text, vectors, links and fields are gone.
+ */
+export async function replaceWithImages(L, doc, images) {
+  for (const [key, im] of Object.entries(images)) {
+    const i = Number(key);
+    const old = doc.getPage(i);
+    removeFieldsOn(L, doc, old);
+    const img = im.type === "png" ? await doc.embedPng(im.bytes) : await doc.embedJpg(im.bytes);
+    const page = doc.insertPage(i, [im.w, im.h]);
+    page.drawImage(img, { x: 0, y: 0, width: im.w, height: im.h });
+    doc.removePage(i + 1);
+  }
+  pruneUnreachable(L, doc);
+}
+
+/** Deletes every object nothing in the file points to, so removed pages are not written out. */
+export function pruneUnreachable(L, doc) {
+  const ctx = doc.context;
+  const seen = new Set();
+  const stack = [ctx.trailerInfo.Root, ctx.trailerInfo.Info, ctx.trailerInfo.Encrypt, ctx.trailerInfo.ID].filter(Boolean);
+  while (stack.length) {
+    const v = stack.pop();
+    if (v instanceof L.PDFRef) {
+      if (seen.has(v.tag)) continue;
+      seen.add(v.tag);
+      const obj = ctx.lookup(v);
+      if (obj) stack.push(obj);
+    } else if (v instanceof L.PDFDict) {
+      stack.push(...v.values());
+    } else if (v instanceof L.PDFArray) {
+      stack.push(...v.asArray());
+    } else if (v instanceof L.PDFStream) {
+      stack.push(v.dict);
+    }
+  }
+  for (const [ref] of ctx.enumerateIndirectObjects()) if (!seen.has(ref.tag)) ctx.delete(ref);
+}
+
+// ---------- crop and resize ----------
+
+/** `rects` maps a 0-based index to a visual-fraction rectangle { x, y, w, h }. */
+export function cropPages(L, doc, rects) {
+  const pages = doc.getPages();
+  for (const [key, f] of Object.entries(rects)) {
+    const page = pages[Number(key)];
+    if (!page) continue;
+    const { box, rot } = pageFrame(page);
+    const r = visualRectToBox(rot, box, f);
+    page.setCropBox(r.x, r.y, r.width, r.height);
+    for (const k of ["TrimBox", "BleedBox", "ArtBox"]) page.node.delete(L.PDFName.of(k));
+  }
+}
+
+/**
+ * Moves each listed page onto a new page of visual size w x h. Content and
+ * annotation rectangles get the same transform, so links and fields follow.
+ */
+export function resizePages(L, doc, indices, { w, h, mode = "fit" }) {
+  const pages = doc.getPages();
+  for (const i of indices) {
+    const page = pages[i];
+    if (!page) continue;
+    const { box, rot } = pageFrame(page);
+    const plan = resizePlan(rot, box, w, h, mode);
+    const { s, tx, ty } = plan;
+    const start = doc.context.register(doc.context.contentStream([L.pushGraphicsState(), L.concatTransformationMatrix(s, 0, 0, s, tx, ty)]));
+    const end = doc.context.register(doc.context.contentStream([L.popGraphicsState()]));
+    page.node.wrapContentStreams(start, end);
+    page.setMediaBox(0, 0, plan.mw, plan.mh);
+    page.setCropBox(0, 0, plan.mw, plan.mh);
+    for (const k of ["TrimBox", "BleedBox", "ArtBox"]) page.node.delete(L.PDFName.of(k));
+    const annots = page.node.Annots();
+    if (!annots) continue;
+    for (let j = 0; j < annots.size(); j++) {
+      const a = annots.lookup(j);
+      const rect = a && a.lookup ? a.lookup(L.PDFName.of("Rect")) : null;
+      if (!(rect instanceof L.PDFArray)) continue;
+      const v = rect.asArray().map((n) => n.asNumber());
+      a.set(L.PDFName.of("Rect"), doc.context.obj([v[0] * s + tx, v[1] * s + ty, v[2] * s + tx, v[3] * s + ty]));
+    }
+  }
+}
+
+// ---------- flatten ----------
+
+const KEEP_ANNOTS = new Set(["Link", "Widget", "Popup"]);
+
+/** The normal appearance stream of an annotation, or null. */
+function normalAppearance(L, annot) {
+  const ap = annot.lookup(L.PDFName.of("AP"));
+  if (!(ap instanceof L.PDFDict)) return null;
+  let n = ap.lookup(L.PDFName.of("N"));
+  if (n instanceof L.PDFDict && !(n instanceof L.PDFStream)) {
+    const as = annot.lookup(L.PDFName.of("AS"));
+    n = as ? n.lookup(as) : null;
+  }
+  return n instanceof L.PDFStream ? n : null;
+}
+
+/**
+ * Draws annotation appearances into page content and removes the annotations.
+ * Links stay clickable. Annotations without an appearance stream are kept.
+ * With `forms`, form fields are flattened too.
+ */
+export function flattenDoc(L, doc, { forms = true, annots = true } = {}) {
+  let flat = 0;
+  let kept = 0;
+  let fields = 0;
+  if (annots) {
+    for (const page of doc.getPages()) {
+      const list = page.node.Annots();
+      if (!list) continue;
+      const keep = [];
+      const gone = new Set();
+      let wrapped = false;
+      for (let j = 0; j < list.size(); j++) {
+        const ref = list.get(j);
+        const a = list.lookup(j);
+        if (!(a instanceof L.PDFDict)) continue;
+        const sub = nameOf(a.lookup(L.PDFName.of("Subtype")));
+        if (KEEP_ANNOTS.has(sub)) {
+          keep.push(ref);
+          continue;
+        }
+        const flags = a.lookup(L.PDFName.of("F"))?.asNumber?.() || 0;
+        const hidden = flags & 2 || flags & 32;
+        const ap = hidden ? null : normalAppearance(L, a);
+        if (!ap && !hidden) {
+          keep.push(ref);
+          kept++;
+          continue;
+        }
+        gone.add(String(ref));
+        if (!ap) continue;
+        const rect = a.lookup(L.PDFName.of("Rect"));
+        const bbox = ap.dict.lookup(L.PDFName.of("BBox"));
+        if (!(rect instanceof L.PDFArray) || !(bbox instanceof L.PDFArray)) continue;
+        const mtx = ap.dict.lookup(L.PDFName.of("Matrix"));
+        const nums = (arr) => arr.asArray().map((n) => n.asNumber());
+        const m = apMatrix(nums(bbox), mtx instanceof L.PDFArray ? nums(mtx) : null, nums(rect));
+        ap.dict.set(L.PDFName.of("Type"), L.PDFName.of("XObject"));
+        ap.dict.set(L.PDFName.of("Subtype"), L.PDFName.of("Form"));
+        const apRef = doc.context.getObjectRef(ap) || doc.context.register(ap);
+        if (!wrapped) {
+          const start = doc.context.register(doc.context.contentStream([L.pushGraphicsState()]));
+          const end = doc.context.register(doc.context.contentStream([L.popGraphicsState()]));
+          page.node.wrapContentStreams(start, end);
+          wrapped = true;
+        }
+        const name = page.node.newXObject("FlatAnnot", apRef);
+        page.pushOperators(L.pushGraphicsState(), L.concatTransformationMatrix(...m), L.drawObject(name), L.popGraphicsState());
+        flat++;
+      }
+      // Popups belong to their parent annotation, so drop the ones whose parent was flattened.
+      const final = keep.filter((ref) => {
+        const a = doc.context.lookup(ref);
+        if (nameOf(a?.lookup?.(L.PDFName.of("Subtype"))) !== "Popup") return true;
+        const parent = a.get(L.PDFName.of("Parent"));
+        return !(parent && gone.has(String(parent)));
+      });
+      if (final.length) page.node.set(L.PDFName.of("Annots"), doc.context.obj(final));
+      else page.node.delete(L.PDFName.of("Annots"));
+    }
+  }
+  if (forms) {
+    try {
+      const form = doc.getForm();
+      fields = form.getFields().length;
+      if (fields) form.flatten();
+    } catch {
+      fields = 0;
+    }
+  }
+  return { annots: flat, kept, fields };
 }
