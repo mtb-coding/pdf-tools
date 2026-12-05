@@ -35,6 +35,8 @@
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
   <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 7V4h14v3M12 4v16M9 20h6"/></symbol>
+  <symbol id="i-bold" viewBox="0 0 24 24"><path d="M7 5h7.2a3.7 3.7 0 0 1 0 7.4H7zM7 12.4h8.1A3.9 3.9 0 0 1 16 20H7z"/></symbol>
+  <symbol id="i-italic" viewBox="0 0 24 24"><path d="M11 5h8M5 19h8M14.5 5l-5 14"/></symbol>
   <symbol id="i-move" viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/></symbol>
   <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
   <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
@@ -60,6 +62,7 @@
   <button role="tab" data-tool="toimages"><svg class="ic"><use href="#i-export"/></svg>PDF to images</button>
   <button role="tab" data-tool="numbers"><svg class="ic"><use href="#i-hash"/></svg>Numbers</button>
   <button role="tab" data-tool="watermark"><svg class="ic"><use href="#i-drop"/></svg>Watermark</button>
+  <button role="tab" data-tool="text"><svg class="ic"><use href="#i-text"/></svg>Text</button>
   <button role="tab" data-tool="sign"><svg class="ic"><use href="#i-pen"/></svg>Sign</button>
   <button role="tab" data-tool="forms"><svg class="ic"><use href="#i-form"/></svg>Forms</button>
 </nav>
@@ -183,22 +186,47 @@
       <button class="btn primary wide" id="wm-go" type="button"><svg class="ic"><use href="#i-check"/></svg>Apply</button>
     </section>
 
+    <section data-panel="text" hidden>
+      <h2>Text <button class="help-btn" type="button" data-help="text" aria-label="Help about text"><svg class="ic"><use href="#i-help"/></svg></button></h2>
+      <div class="btn-grid">
+        <button class="btn" id="add-text" type="button"><svg class="ic"><use href="#i-text"/></svg>Add text</button>
+      </div>
+      <label class="field">Font
+        <select id="tx-font" aria-label="Font">
+          <option value="helvetica">Helvetica</option>
+          <option value="times">Times</option>
+          <option value="courier">Courier</option>
+          <option value="dejavu">DejaVu Sans</option>
+        </select>
+      </label>
+      <div class="pair">
+        <div class="field">Style
+          <div class="style-toggles">
+            <button class="btn icon" id="tx-bold" type="button" aria-pressed="false" title="Bold" aria-label="Bold"><svg class="ic"><use href="#i-bold"/></svg></button>
+            <button class="btn icon" id="tx-italic" type="button" aria-pressed="false" title="Italic" aria-label="Italic"><svg class="ic"><use href="#i-italic"/></svg></button>
+          </div>
+        </div>
+        <label class="field">Size<input id="tx-size" type="number" min="6" max="72" value="14" inputmode="numeric"></label>
+      </div>
+      <label class="field">Color<input id="tx-color" type="color" value="#1b1b1b"></label>
+      <div class="field">Align
+        <div class="seg" role="radiogroup" aria-label="Align">
+          <label><input type="radio" name="tx-align" value="left" checked><span>Left</span></label>
+          <label><input type="radio" name="tx-align" value="center"><span>Center</span></label>
+          <label><input type="radio" name="tx-align" value="right"><span>Right</span></label>
+        </div>
+      </div>
+      <label class="check"><input id="tx-bg" type="checkbox"><span>White background</span></label>
+      <p class="hint">Tap the page to add a box. Drag to move, and the corner to change width. Tap Apply to write it into the PDF.</p>
+      <button class="btn primary wide" id="text-go" type="button"><svg class="ic"><use href="#i-check"/></svg>Apply</button>
+    </section>
+
     <section data-panel="sign" hidden>
       <h2>Sign <button class="help-btn" type="button" data-help="sign" aria-label="Help about signing"><svg class="ic"><use href="#i-help"/></svg></button></h2>
-      <div class="pager">
-        <button class="btn icon" id="sign-prev" type="button" aria-label="Previous page"><svg class="ic"><use href="#i-left"/></svg></button>
-        <span id="sign-page">Page 1</span>
-        <button class="btn icon" id="sign-next" type="button" aria-label="Next page"><svg class="ic"><use href="#i-right"/></svg></button>
-      </div>
       <div class="btn-grid">
-        <button class="btn" id="add-text" type="button"><svg class="ic"><use href="#i-text"/></svg>Text</button>
         <button class="btn" id="add-sig" type="button"><svg class="ic"><use href="#i-pen"/></svg>Signature</button>
       </div>
-      <div id="ov-props" class="pair" hidden>
-        <label class="field">Size<input id="ov-size" type="number" min="6" max="72" value="14" inputmode="numeric"></label>
-        <label class="field">Color<input id="ov-color" type="color" value="#1b1b1b"></label>
-      </div>
-      <p class="hint">Tap the page to add text. Drag the handle to move it.</p>
+      <p class="hint">Tap Signature to draw one or pick an image. Drag the handle to move it, and the corner to resize it. Tap Apply to write it into the PDF.</p>
       <button class="btn primary wide" id="sign-go" type="button"><svg class="ic"><use href="#i-check"/></svg>Apply</button>
     </section>
 
@@ -226,6 +254,11 @@
     </button>
     <div class="grid" id="grid" aria-label="Pages"></div>
     <div class="editor" id="editor" hidden>
+      <div class="pager">
+        <button class="btn icon" id="sign-prev" type="button" aria-label="Previous page"><svg class="ic"><use href="#i-left"/></svg></button>
+        <span id="sign-page">Page 1</span>
+        <button class="btn icon" id="sign-next" type="button" aria-label="Next page"><svg class="ic"><use href="#i-right"/></svg></button>
+      </div>
       <div class="stage" id="stage"><canvas id="sign-canvas"></canvas><div class="layer" id="layer"></div></div>
     </div>
   </section>
@@ -288,9 +321,13 @@
       <h4>Reorder</h4>
       <p>Tap a page to check or uncheck it. On a computer, hold Shift and click to check a range. Drag a page to move it. On a phone, hold a page before dragging it.</p>
     </section>
+    <section id="help-text">
+      <h4>Text</h4>
+      <p>Tap the page to add a text box, then type in it. Tap a box again to edit it. Drag the handle to move it, and the corner to change how wide the lines wrap. Choose a font, bold, italic, size, color and alignment. Times, Helvetica and Courier are built in. DejaVu Sans can show accented letters and symbols such as ✓. Emoji are not supported. Italic is not available for DejaVu Sans. A white background can cover what's underneath. Boxes stay editable until you tap Apply. If you switch tools first, you can apply, discard, or stay.</p>
+    </section>
     <section id="help-sign">
       <h4>Sign</h4>
-      <p>Tap the page or Text to add a text box. Tap Signature to draw one or pick an image. Drag the handle to move it, and the corner to resize it. Tap Apply to write them into the PDF. If you switch tools first, you can apply, discard, or stay.</p>
+      <p>Tap Signature to draw one or pick an image. Drag the handle to move it, and the corner to resize it. Tap Apply to write it into the PDF. Use the Text tool to add a name or date. If you switch tools first, you can apply, discard, or stay.</p>
     </section>
     <section id="help-forms">
       <h4>Forms</h4>

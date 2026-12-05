@@ -4,6 +4,7 @@ import * as L from "../vendor/pdf-lib/pdf-lib.esm.min.js";
 import * as pdfjs from "../vendor/pdfjs/pdf.min.mjs";
 import * as ops from "../src/pdfops.mjs";
 import { parseRanges } from "../src/core.mjs";
+import { loadFontFile, loadFontkit } from "../src/fontkit.mjs";
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL("../vendor/pdfjs/pdf.worker.min.mjs", import.meta.url).href;
 
@@ -168,4 +169,37 @@ test("flattening removes fields and keeps the filled text", async () => {
 test("encrypted files are recognized", () => {
   assert.equal(ops.isEncryptedError(new Error("Input document to `PDFDocument.load` is encrypted.")), true);
   assert.equal(ops.isEncryptedError(new Error("Failed to parse")), false);
+});
+
+test("multi-line aligned Unicode text embeds with DejaVu and extracts", async () => {
+  const fontkit = await loadFontkit();
+  const fontFiles = {
+    "DejaVuSans.ttf": await loadFontFile("DejaVuSans.ttf"),
+  };
+  const out = await L.PDFDocument.load(await sample(1));
+  await ops.stampOverlays(L, out, {
+    0: [
+      {
+        type: "text",
+        x: 0.1,
+        y: 0.2,
+        w: 0.5,
+        text: "Café line\n✓ right",
+        size: 18,
+        color: "#112233",
+        font: "dejavu",
+        align: "right",
+      },
+    ],
+  }, { fontkit, fontFiles });
+  const bytes = await out.save();
+  const t = await pageTexts(bytes);
+  assert.match(t[0].text, /Café line/);
+  assert.match(t[0].text, /\u2713 right/);
+  const cafe = t[0].items.find((i) => i.str.includes("Café"));
+  const tick = t[0].items.find((i) => i.str.includes("\u2713"));
+  assert.ok(cafe && tick, "both lines extracted");
+  // Right-aligned in a box from x=60 to x=360; each line's x should differ and sit near the right edge.
+  assert.ok(cafe.transform[4] < tick.transform[4], `longer line starts further left ${cafe.transform[4]} vs ${tick.transform[4]}`);
+  assert.ok(Math.abs((cafe.transform[4] + cafe.width) - (tick.transform[4] + tick.width)) < 2, "right edges line up");
 });

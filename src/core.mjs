@@ -320,9 +320,34 @@ export function createDirty() {
   };
 }
 
-export function hasPendingOverlays(overlays) {
+export function hasPendingOverlays(overlays, type) {
   const lists = overlays instanceof Map ? [...overlays.values()] : Object.values(overlays || {});
-  return lists.some((items) => (items || []).some((o) => o.type === "image" || String(o.text || "").trim()));
+  return lists.some((items) =>
+    (items || []).some((o) => {
+      if (type && o.type !== type) return false;
+      return o.type === "image" || Boolean(String(o.text || "").trim());
+    }),
+  );
+}
+
+export function overlaysOfType(overlays, type) {
+  const src = overlays instanceof Map ? overlays : new Map(Object.entries(overlays || {}));
+  const out = new Map();
+  for (const [id, items] of src) {
+    const kept = (items || []).filter((o) => o.type === type);
+    if (kept.length) out.set(id, kept);
+  }
+  return out;
+}
+
+export function clearOverlaysOfType(overlays, type) {
+  const src = overlays instanceof Map ? overlays : new Map(Object.entries(overlays || {}));
+  const out = new Map();
+  for (const [id, items] of src) {
+    const kept = (items || []).filter((o) => o.type !== type);
+    if (kept.length) out.set(id, kept);
+  }
+  return out;
 }
 
 export function hasPendingForms(values) {
@@ -345,4 +370,125 @@ export function idsFromRanges(pages, text, { src = null, count = null } = {}) {
   const ids = src ? pool.filter((p) => want.has(p.index)).map((p) => p.id) : [...want].filter((i) => pages[i]).map((i) => pages[i].id);
   if (!ids.length) return { error: "None of those pages are in the grid" };
   return { ids };
+}
+
+
+// ---------- text boxes ----------
+
+export const TEXT_LEADING = 1.2;
+
+export const TEXT_FONTS = {
+  helvetica: { id: "helvetica", label: "Helvetica", kind: "standard", bold: true, italic: true },
+  times: { id: "times", label: "Times", kind: "standard", bold: true, italic: true },
+  courier: { id: "courier", label: "Courier", kind: "standard", bold: true, italic: true },
+  dejavu: {
+    id: "dejavu",
+    label: "DejaVu Sans",
+    kind: "embedded",
+    bold: true,
+    italic: false,
+    files: { regular: "DejaVuSans.ttf", bold: "DejaVuSans-Bold.ttf" },
+  },
+};
+
+export function standardFontName(font, bold, italic) {
+  const b = Boolean(bold);
+  const i = Boolean(italic);
+  if (font === "times") return i && b ? "TimesRomanBoldItalic" : b ? "TimesRomanBold" : i ? "TimesRomanItalic" : "TimesRoman";
+  if (font === "courier") return i && b ? "CourierBoldOblique" : b ? "CourierBold" : i ? "CourierOblique" : "Courier";
+  return i && b ? "HelveticaBoldOblique" : b ? "HelveticaBold" : i ? "HelveticaOblique" : "Helvetica";
+}
+
+export function embeddedFontFile(font, bold) {
+  const spec = TEXT_FONTS[font];
+  if (!spec || spec.kind !== "embedded") return null;
+  return bold && spec.bold ? spec.files.bold : spec.files.regular;
+}
+
+export function cssFontFamily(font) {
+  if (font === "times") return 'Times, "Times New Roman", serif';
+  if (font === "courier") return 'Courier, "Courier New", monospace';
+  if (font === "dejavu") return '"DejaVu Sans", sans-serif';
+  return "Helvetica, Arial, sans-serif";
+}
+
+/**
+ * Wraps text into lines that fit in maxWidth. measure(str) returns the width
+ * of str in the same units as maxWidth. Newlines always break. A word longer
+ * than maxWidth is split.
+ */
+export function wrapLines(text, maxWidth, measure) {
+  const width = Math.max(0, Number(maxWidth) || 0);
+  const fit = typeof measure === "function" ? measure : (s) => [...String(s)].length;
+  const hardWrap = (word) => {
+    const chars = [...word];
+    const parts = [];
+    let cur = "";
+    for (const ch of chars) {
+      const next = cur + ch;
+      if (cur && fit(next) > width) {
+        parts.push(cur);
+        cur = ch;
+      } else cur = next;
+    }
+    if (cur) parts.push(cur);
+    return parts.length ? parts : [""];
+  };
+
+  const lines = [];
+  for (const para of String(text ?? "").split(/\r?\n/)) {
+    if (para === "") {
+      lines.push("");
+      continue;
+    }
+    const tokens = para.split(/(\s+)/);
+    let cur = "";
+    for (const tok of tokens) {
+      if (!tok) continue;
+      if (/^\s+$/.test(tok)) {
+        if (cur) cur += tok;
+        continue;
+      }
+      const trial = cur + tok;
+      if (cur && fit(trial) > width) {
+        lines.push(cur.replace(/[ \t]+$/g, ""));
+        cur = "";
+      }
+      if (!cur && fit(tok) > width) {
+        const parts = hardWrap(tok);
+        const last = parts.pop();
+        lines.push(...parts);
+        cur = last;
+      } else cur = cur ? cur + tok : tok;
+    }
+    lines.push(cur.replace(/[ \t]+$/g, ""));
+  }
+  if (!lines.length) lines.push("");
+  return lines;
+}
+
+export function textBoxHeight(lineCount, size, leading = TEXT_LEADING, pad = 0) {
+  return Math.max(1, lineCount) * size * leading + 2 * pad;
+}
+
+/**
+ * Positions in visual space (origin at the bottom-left of the visible page).
+ * Overlay x,y,w are fractions of visual width/height; y is the top of the box.
+ * widths[i] is the measured width of lines[i] in the same units as vw.
+ */
+export function layoutTextBox({ lines, widths, x, y, w, size, align = "left", leading = TEXT_LEADING, vw, vh, pad = 0 }) {
+  const boxW = w * vw;
+  const boxX = x * vw;
+  const lead = size * leading;
+  const n = Math.max(1, (lines || []).length);
+  const boxH = n * lead + 2 * pad;
+  const top = vh - y * vh;
+  const positioned = (lines || []).map((text, i) => {
+    const lw = widths[i] ?? 0;
+    let lx = boxX + pad;
+    if (align === "center") lx = boxX + pad + (boxW - 2 * pad - lw) / 2;
+    else if (align === "right") lx = boxX + boxW - pad - lw;
+    return { text, x: lx, y: top - pad - size - i * lead, w: lw };
+  });
+  return { lines: positioned, box: { x: boxX, y: top - boxH, w: boxW, h: boxH } };
 }

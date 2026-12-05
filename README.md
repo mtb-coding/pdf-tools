@@ -12,15 +12,17 @@ Live: https://mtb-coding.github.io/pdf-tools/
 - **PDF to images.** Render all or selected pages to PNG or JPG at 1x, 2x or 3x. Several images download as a zip.
 - **Numbers.** Add page numbers at one of six positions, in the formats `1`, `1 of 9`, `Page 1` or `Page 1 of 9`, with a start number, size and an option to skip the first page.
 - **Watermark.** Add text with a size, opacity, angle and color to all pages or the selected pages.
-- **Sign.** Tap a page to add text, or draw a signature or pick an image of one. Drag to move and resize, then apply. Switching tools asks you to apply or discard unapplied work. A dot on Save means the document has unsaved changes.
+- **Text.** Tap a page to add a text box, then type in it. You can edit, move and resize the box, and set the font, bold, italic, size, color, alignment and an optional white background. Helvetica, Times and Courier are built in. DejaVu Sans can show accented letters and symbols such as ✓. Emoji are not supported. Italic is not available for DejaVu Sans. Boxes stay editable until you apply them. Switching tools asks you to apply or discard unapplied work.
+- **Sign.** Draw a signature or pick an image of one. Drag to move and resize, then apply. Use the Text tool for a name or date. Switching tools asks you to apply or discard unapplied work. A dot on Save means the document has unsaved changes.
 - **Forms.** Fill text, checkbox, dropdown and radio fields. Flatten makes the answers part of the page so they can't be changed.
 
-Numbers, watermarks, signatures and form answers are applied to the working document right away, so the grid shows the result and Undo can remove it.
+Numbers, watermarks, text, signatures and form answers are applied to the working document right away, so the grid shows the result and Undo can remove it.
 
 ## Limits
 
 - pdf-lib can't decrypt PDFs. A file that only has an owner password, which blocks editing, is opened as page images rendered by pdf.js. A file that needs a password to open asks for it and is opened the same way. Text in those pages can't be selected.
-- Fonts for numbers, watermarks and text boxes are Helvetica, which covers Western European characters. Other characters become `?`.
+- Fonts for numbers and watermarks are Helvetica, which covers Western European characters. Other characters become `?`.
+- Text boxes can use Helvetica, Times, Courier or DejaVu Sans. DejaVu Sans covers Western European letters, accented characters and symbols such as ✓. Characters the chosen font cannot draw become `?`. Emoji are not supported.
 - Merging files keeps form fields fillable. Fields with the same name in two files share a value.
 
 ## Development
@@ -31,7 +33,7 @@ There is no build step. Serve the folder with any static server and open `index.
 npm test   # node --test tests/*.test.mjs
 ```
 
-- `src/core.mjs` has the logic that needs no DOM: range parsing, page-number labels, image fitting, coordinate mapping for rotated pages, the page list operations, and dirty-flag helpers.
+- `src/core.mjs` has the logic that needs no DOM: range parsing, page-number labels, image fitting, text wrapping and alignment, coordinate mapping for rotated pages, the page list operations, and dirty-flag helpers.
 - `src/pdfops.mjs` builds PDFs with pdf-lib and runs in both the browser and node.
 - `tests/pdf.test.mjs` builds PDFs with the vendored pdf-lib, applies edits, and reads the results back with pdf.js.
 - When shell files change, bump `CACHE` in `sw.js`.
@@ -43,3 +45,5 @@ These libraries are vendored in `vendor/` with their license files:
 - [pdf-lib](https://github.com/Hopding/pdf-lib) 1.17.1, MIT
 - [pdf.js](https://github.com/mozilla/pdf.js) (pdfjs-dist 6.5.438, legacy build), Apache-2.0. The standard fonts and decoders in `vendor/pdfjs/` carry their own licenses next to them.
 - [fflate](https://github.com/101arrowz/fflate) 0.8.3, MIT
+- [@pdf-lib/fontkit](https://github.com/Hopding/pdf-lib/tree/master/apps/web/src/assets/fontkit) 1.1.1, MIT, in `vendor/fontkit/`
+- [DejaVu Sans](https://dejavu-fonts.github.io/) (subset, Regular and Bold), Bitstream Vera license, in `vendor/fonts/`

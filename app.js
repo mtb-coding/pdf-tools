@@ -3,6 +3,7 @@ import * as pdfjs from "./vendor/pdfjs/pdf.min.mjs";
 import { zipSync } from "./vendor/fflate/fflate.mjs";
 import * as C from "./src/core.mjs";
 import * as ops from "./src/pdfops.mjs";
+import { loadFontFile, loadFontkit } from "./src/fontkit.mjs";
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdfjs/pdf.worker.min.mjs", import.meta.url).href;
 const PDFJS_OPTS = {
@@ -442,12 +443,13 @@ function render() {
   $("#export-checked").disabled = n === 0;
   $("#sel-export").hidden = n === 0;
   renderFiles();
-  const signing = state.tool === "sign" && has;
-  grid.hidden = signing;
-  $("#editor").hidden = !signing;
+  const editing = (state.tool === "sign" || state.tool === "text") && has;
+  grid.hidden = editing;
+  $("#editor").hidden = !editing;
+  $("#editor").classList.toggle("text-mode", state.tool === "text");
   renderGrid();
   updateSplitInfo();
-  if (signing) renderEditor();
+  if (editing) renderEditor();
   if (state.tool === "forms") renderForms();
 }
 
@@ -457,7 +459,7 @@ function setTool(tool) {
   state.tool = tool;
   for (const b of $$(".tools button")) b.setAttribute("aria-selected", String(b.dataset.tool === tool));
   for (const s of $$("[data-panel]")) s.hidden = s.dataset.panel !== tool;
-  if (tool === "sign") {
+  if (tool === "sign" || tool === "text") {
     const first = selectedIndices()[0];
     if (first !== undefined) state.signIndex = first;
   }
@@ -465,7 +467,8 @@ function setTool(tool) {
 }
 
 function pendingKind() {
-  if (state.tool === "sign" && C.hasPendingOverlays(state.overlays)) return "sign";
+  if (state.tool === "text" && C.hasPendingOverlays(state.overlays, "text")) return "text";
+  if (state.tool === "sign" && C.hasPendingOverlays(state.overlays, "image")) return "sign";
   if (state.tool === "forms" && C.hasPendingForms(state.formValues)) return "forms";
   return null;
 }
@@ -510,24 +513,27 @@ async function requestTool(tool) {
   if (tool === state.tool) return;
   const kind = pendingKind();
   if (kind) {
-    const choice = await ask(
-      "Apply changes?",
-      kind === "sign" ? "You have text or a signature that hasn't been applied yet." : "You have form answers that haven't been applied yet.",
-      [
-        { label: "Cancel", value: "cancel" },
-        { label: "Discard", value: "discard" },
-        { label: "Apply", value: "apply", primary: true },
-      ],
-    );
+    const body =
+      kind === "text"
+        ? "You have text that hasn't been applied yet."
+        : kind === "sign"
+          ? "You have a signature that hasn't been applied yet."
+          : "You have form answers that haven't been applied yet.";
+    const choice = await ask("Apply changes?", body, [
+      { label: "Cancel", value: "cancel" },
+      { label: "Discard", value: "discard" },
+      { label: "Apply", value: "apply", primary: true },
+    ]);
     if (choice === "cancel") return;
     if (choice === "apply") {
-      await run(kind === "sign" ? "Applying" : "Filling form", kind === "sign" ? doSign : doForms);
+      const job = kind === "text" ? doText : kind === "sign" ? doSign : doForms;
+      await run(kind === "forms" ? "Filling form" : "Applying", job);
       if (pendingKind()) return;
-    } else if (kind === "sign") {
-      state.overlays.clear();
-      activeOv = null;
-    } else {
+    } else if (kind === "forms") {
       state.formValues = {};
+    } else {
+      state.overlays = C.clearOverlaysOfType(state.overlays, kind === "text" ? "text" : "image");
+      activeOv = null;
     }
   }
   setTool(tool);
@@ -885,27 +891,39 @@ async function renderEditor() {
   renderOverlays();
 }
 
+function styleText(el, it) {
+  el.style.setProperty("--size", it.size);
+  el.style.setProperty("--color", it.color);
+  el.style.setProperty("--ff", C.cssFontFamily(it.font));
+  el.style.setProperty("--fw", it.bold ? "700" : "400");
+  el.style.setProperty("--fs", it.italic && C.TEXT_FONTS[it.font]?.italic ? "italic" : "normal");
+  el.style.setProperty("--ta", it.align || "left");
+  el.style.setProperty("--bgbox", it.background ? "#fff" : "transparent");
+  el.style.setProperty("--pad", it.background ? "0.12em 0.28em" : "0");
+}
+
 function renderOverlays() {
   const p = currentPage();
+  const kind = state.tool === "sign" ? "image" : "text";
   layer.innerHTML = "";
-  for (const it of itemsFor(p)) {
+  for (const it of itemsFor(p).filter((o) => o.type === kind)) {
     const el = document.createElement("div");
     el.className = `ov${it.type === "image" ? " img" : ""}${it.id === activeOv ? " on" : ""}`;
     el.dataset.oid = it.id;
     el.style.left = `${it.x * 100}%`;
     el.style.top = `${it.y * 100}%`;
+    el.style.width = `${it.w * 100}%`;
     if (it.type === "image") {
-      el.style.width = `${it.w * 100}%`;
       el.style.height = `${it.h * 100}%`;
       el.innerHTML = `<img src="${it.url}" alt="">`;
-      el.insertAdjacentHTML("beforeend", `<span class="ov-handle ov-size" aria-hidden="true">${icon("resize")}</span>`);
     } else {
-      el.innerHTML = `<div class="ov-text" contenteditable="true" spellcheck="false"></div><span class="ov-handle ov-move" aria-hidden="true">${icon("move")}</span>`;
-      const t = el.firstElementChild;
-      t.textContent = it.text;
-      t.style.setProperty("--size", it.size);
-      t.style.setProperty("--color", it.color);
+      el.innerHTML = `<div class="ov-text" contenteditable="true" spellcheck="false"></div>`;
+      const box = el.firstElementChild;
+      box.textContent = it.text;
+      styleText(box, it);
     }
+    el.insertAdjacentHTML("beforeend", `<span class="ov-handle ov-move" aria-hidden="true">${icon("move")}</span>`);
+    el.insertAdjacentHTML("beforeend", `<span class="ov-handle ov-size" aria-hidden="true">${icon("resize")}</span>`);
     el.insertAdjacentHTML("beforeend", `<button type="button" class="ov-handle ov-del" aria-label="Remove">${icon("x")}</button>`);
     layer.append(el);
   }
@@ -922,18 +940,54 @@ function selectOv(id) {
   syncProps();
 }
 
+function readTextStyle() {
+  const font = $("#tx-font").value;
+  const italicOk = Boolean(C.TEXT_FONTS[font]?.italic);
+  return {
+    font,
+    bold: $("#tx-bold").getAttribute("aria-pressed") === "true",
+    italic: italicOk && $("#tx-italic").getAttribute("aria-pressed") === "true",
+    size: Math.min(72, Math.max(6, Number($("#tx-size").value) || 14)),
+    color: $("#tx-color").value || "#1b1b1b",
+    align: radio("tx-align") || "left",
+    background: $("#tx-bg").checked,
+  };
+}
+
+function writeTextStyle(it) {
+  if (it) {
+    $("#tx-font").value = it.font || "helvetica";
+    $("#tx-bold").setAttribute("aria-pressed", String(Boolean(it.bold)));
+    $("#tx-italic").setAttribute("aria-pressed", String(Boolean(it.italic)));
+    $("#tx-size").value = it.size;
+    $("#tx-color").value = it.color;
+    for (const r of $$('input[name="tx-align"]')) r.checked = r.value === (it.align || "left");
+    $("#tx-bg").checked = Boolean(it.background);
+  }
+  const font = $("#tx-font").value;
+  const italicOk = Boolean(C.TEXT_FONTS[font]?.italic);
+  $("#tx-italic").disabled = !italicOk;
+  if (!italicOk) $("#tx-italic").setAttribute("aria-pressed", "false");
+  if (font === "dejavu") loadFontkit().catch(() => {});
+}
+
 function syncProps() {
   const it = activeOv && findOv(activeOv);
-  const show = Boolean(it && it.type === "text");
-  $("#ov-props").hidden = !show;
-  if (show) {
-    $("#ov-size").value = it.size;
-    $("#ov-color").value = it.color;
-  }
+  if (it && it.type === "text") writeTextStyle(it);
+  else writeTextStyle(null);
+}
+
+function applyTextStyle() {
+  const style = readTextStyle();
+  const it = activeOv && findOv(activeOv);
+  if (!it || it.type !== "text") return;
+  Object.assign(it, style);
+  const box = $(`.ov[data-oid="${it.id}"] .ov-text`, layer);
+  if (box) styleText(box, it);
 }
 
 function addText(x, y) {
-  const it = { id: uid("o"), type: "text", x, y, w: 0.2, h: 0.03, text: "", size: 14, color: "#1b1b1b" };
+  const it = { id: uid("o"), type: "text", x, y, w: 0.45, h: 0.06, text: "", ...readTextStyle() };
   itemsFor(currentPage()).push(it);
   activeOv = it.id;
   renderOverlays();
@@ -972,11 +1026,13 @@ layer.addEventListener("pointermove", (e) => {
   const dx = (e.clientX - ovDrag.x0) / rect.width;
   const dy = (e.clientY - ovDrag.y0) / rect.height;
   if (ovDrag.resize) {
-    const w = Math.max(0.04, Math.min(1 - it.x, ovDrag.ow + dx));
+    const w = Math.max(0.08, Math.min(1 - it.x, ovDrag.ow + dx));
     it.w = w;
-    it.h = (w * ovDrag.oh) / ovDrag.ow;
     el.style.width = `${it.w * 100}%`;
-    el.style.height = `${it.h * 100}%`;
+    if (it.type === "image") {
+      it.h = (w * ovDrag.oh) / ovDrag.ow;
+      el.style.height = `${it.h * 100}%`;
+    }
   } else {
     const w = el.offsetWidth / rect.width;
     const h = el.offsetHeight / rect.height;
@@ -997,6 +1053,7 @@ layer.addEventListener("pointerup", (e) => {
     selectOv(null);
     return;
   }
+  if (state.tool !== "text") return;
   const rect = layer.getBoundingClientRect();
   addText((e.clientX - rect.left) / rect.width, Math.max(0, (e.clientY - rect.top) / rect.height - 0.012));
 });
@@ -1016,33 +1073,62 @@ layer.addEventListener("focusin", (e) => {
   if (el) selectOv(el.dataset.oid);
 });
 
-$("#ov-size").addEventListener("input", (e) => {
-  const it = activeOv && findOv(activeOv);
-  if (!it) return;
-  it.size = Math.min(72, Math.max(6, Number(e.target.value) || 14));
-  $(`.ov[data-oid="${it.id}"] .ov-text`, layer)?.style.setProperty("--size", it.size);
+function onTextStyle() {
+  writeTextStyle(null);
+  applyTextStyle();
+}
+$("#tx-font").addEventListener("change", onTextStyle);
+$("#tx-size").addEventListener("input", onTextStyle);
+$("#tx-color").addEventListener("input", onTextStyle);
+$("#tx-bg").addEventListener("change", onTextStyle);
+for (const r of $$('input[name="tx-align"]')) r.addEventListener("change", onTextStyle);
+$("#tx-bold").addEventListener("click", () => {
+  const on = $("#tx-bold").getAttribute("aria-pressed") !== "true";
+  $("#tx-bold").setAttribute("aria-pressed", String(on));
+  applyTextStyle();
 });
-$("#ov-color").addEventListener("input", (e) => {
-  const it = activeOv && findOv(activeOv);
-  if (!it) return;
-  it.color = e.target.value;
-  $(`.ov[data-oid="${it.id}"] .ov-text`, layer)?.style.setProperty("--color", it.color);
+$("#tx-italic").addEventListener("click", () => {
+  if ($("#tx-italic").disabled) return;
+  const on = $("#tx-italic").getAttribute("aria-pressed") !== "true";
+  $("#tx-italic").setAttribute("aria-pressed", String(on));
+  applyTextStyle();
 });
 
-async function doSign() {
+async function fontOptsFor(map) {
+  const files = new Set();
+  for (const items of Object.values(map)) {
+    for (const it of items) {
+      const file = C.embeddedFontFile(it.font, it.bold);
+      if (file) files.add(file);
+    }
+  }
+  if (!files.size) return {};
+  const fontFiles = {};
+  for (const name of files) fontFiles[name] = await loadFontFile(name);
+  return { fontkit: await loadFontkit(), fontFiles };
+}
+
+async function applyOverlays(type) {
   needPages();
   const map = {};
   state.pages.forEach((p, i) => {
-    const items = (state.overlays.get(p.id) || []).filter((o) => o.type === "image" || o.text.trim());
+    const items = (state.overlays.get(p.id) || []).filter((o) => {
+      if (o.type !== type) return false;
+      return type === "image" || String(o.text || "").trim();
+    });
     if (items.length) map[i] = items;
   });
-  if (!Object.keys(map).length) throw userError("Add text or a signature first.");
-  await bake((doc) => ops.stampOverlays(L, doc, map));
-  state.overlays.clear();
+  if (!Object.keys(map).length) throw userError(type === "text" ? "Add text first." : "Add a signature first.");
+  const opts = type === "text" ? await fontOptsFor(map) : {};
+  await bake((doc) => ops.stampOverlays(L, doc, map, opts));
+  state.overlays = C.clearOverlaysOfType(state.overlays, type);
   activeOv = null;
   render();
   return "Added to the PDF";
 }
+
+const doText = () => applyOverlays("text");
+const doSign = () => applyOverlays("image");
 
 // ---------- signature pad ----------
 
@@ -1310,6 +1396,7 @@ $("#toimg-go").addEventListener("click", () => run("Rendering", doToImages));
 $("#num-go").addEventListener("click", () => run("Adding numbers", doNumbers));
 $("#wm-go").addEventListener("click", () => run("Adding watermark", doWatermark));
 $("#sign-go").addEventListener("click", () => run("Applying", doSign));
+$("#text-go").addEventListener("click", () => run("Applying", doText));
 $("#form-go").addEventListener("click", () => run("Filling form", doForms));
 $("#img-size").addEventListener("change", () => ($("#img-orient-field").hidden = $("#img-size").value === "fit"));
 $("#img-orient-field").hidden = true;

@@ -3,13 +3,18 @@
 import {
   anchorPosition,
   centeredOrigin,
+  embeddedFontFile,
   fitImage,
   hexToRgb,
+  layoutTextBox,
   normRot,
   overlayRect,
   pageNumberLabels,
+  standardFontName,
+  TEXT_FONTS,
   visualSize,
   visualToPage,
+  wrapLines,
 } from "./core.mjs";
 
 export function isEncryptedError(err) {
@@ -195,16 +200,46 @@ export async function stampWatermark(L, doc, { text = "DRAFT", size = 60, opacit
 
 /**
  * Overlay items use fractions of the visual page with a top-left origin:
- * { type: "text", x, y, w, h, text, size, color } or { type: "image", x, y, w, h, png }.
+ * { type: "text", x, y, w, h, text, size, color, font, bold, italic, align, background }
+ * or { type: "image", x, y, w, h, png }.
  * `overlays` maps a 0-based page index to its items.
+ * Pass `{ fontkit, fontFiles }` when any item uses an embedded font such as DejaVu.
  */
-export async function stampOverlays(L, doc, overlays) {
-  const font = await doc.embedFont(L.StandardFonts.Helvetica);
+export async function stampOverlays(L, doc, overlays, opts = {}) {
+  const { fontkit, fontFiles = {} } = opts;
   const pages = doc.getPages();
   const images = new Map();
+  const standard = {};
+  const embedded = new Map();
+  let registered = false;
+
+  async function fontFor(it) {
+    const id = it.font && TEXT_FONTS[it.font] ? it.font : "helvetica";
+    const spec = TEXT_FONTS[id];
+    const bold = Boolean(it.bold && spec.bold);
+    const italic = Boolean(it.italic && spec.italic);
+    if (spec.kind === "embedded") {
+      const file = embeddedFontFile(id, bold);
+      if (embedded.has(file)) return embedded.get(file);
+      const bytes = fontFiles[file];
+      if (!bytes) throw new Error("Missing font " + file);
+      if (!registered) {
+        if (!fontkit) throw new Error("fontkit is required for this font");
+        doc.registerFontkit(fontkit);
+        registered = true;
+      }
+      const font = await doc.embedFont(bytes, { subset: true });
+      embedded.set(file, font);
+      return font;
+    }
+    const name = standardFontName(id, bold, italic);
+    if (!standard[name]) standard[name] = await doc.embedFont(L.StandardFonts[name]);
+    return standard[name];
+  }
+
   for (const [key, items] of Object.entries(overlays)) {
     const page = pages[Number(key)];
-    if (!page) continue;
+    if (!page || !items?.length) continue;
     const { box, rot, w: vw, h: vh } = pageFrame(page);
     for (const it of items) {
       if (it.type === "image") {
@@ -217,23 +252,46 @@ export async function stampOverlays(L, doc, overlays) {
         const p = visualToPage(rot, box, r.x, r.y);
         page.drawImage(img, { x: p.x, y: p.y, width: r.w, height: r.h, rotate: L.degrees(rot) });
       } else if (it.text) {
-        const c = hexToRgb(it.color);
-        const lines = safeText(font, it.text).split(/\r?\n/);
-        const lead = it.size * 1.2;
-        lines.forEach((line, k) => {
-          const x = it.x * vw;
-          const y = vh - it.y * vh - it.size - k * lead;
-          drawVisualText(L, page, line, { font, size: it.size, color: L.rgb(c.r, c.g, c.b), x, y });
+        const font = await fontFor(it);
+        const size = it.size || 14;
+        const pad = it.background ? Math.max(2, size * 0.2) : 0;
+        const maxW = Math.max(1, (it.w || 0.45) * vw - 2 * pad);
+        const raw = wrapLines(it.text, maxW, (s) => font.widthOfTextAtSize(safeText(font, s), size));
+        const lines = raw.map((ln) => safeText(font, ln));
+        const widths = lines.map((ln) => font.widthOfTextAtSize(ln, size));
+        const layout = layoutTextBox({
+          lines,
+          widths,
+          x: it.x,
+          y: it.y,
+          w: it.w || 0.45,
+          size,
+          align: it.align || "left",
+          vw,
+          vh,
+          pad,
         });
+        if (it.background) {
+          const p = visualToPage(rot, box, layout.box.x, layout.box.y);
+          page.drawRectangle({
+            x: p.x,
+            y: p.y,
+            width: layout.box.w,
+            height: layout.box.h,
+            rotate: L.degrees(rot),
+            color: L.rgb(1, 1, 1),
+          });
+        }
+        const c = hexToRgb(it.color || "#1b1b1b");
+        for (const line of layout.lines) {
+          if (!line.text) continue;
+          drawVisualText(L, page, line.text, { font, size, color: L.rgb(c.r, c.g, c.b), x: line.x, y: line.y });
+        }
       }
     }
   }
 }
 
-/**
- * Items: { bytes, type: "jpg" | "png", w, h, page?: { w, h } }. A `page`
- * override draws the image over the whole page at that size.
- */
 export async function imagesToDoc(L, items, opts) {
   const doc = await L.PDFDocument.create();
   for (const it of items) {

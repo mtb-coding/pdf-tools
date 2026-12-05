@@ -154,6 +154,14 @@ test("hasPendingOverlays and hasPendingForms ignore empty drafts", () => {
   ov.get("p1").push({ type: "text", text: "Hello" });
   assert.equal(C.hasPendingOverlays(ov), true);
   assert.equal(C.hasPendingOverlays({ 0: [{ type: "image", png: 1 }] }), true);
+  ov.get("p1").push({ type: "image", png: 1 });
+  assert.equal(C.hasPendingOverlays(ov, "text"), true);
+  assert.equal(C.hasPendingOverlays(ov, "image"), true);
+  assert.equal(C.hasPendingOverlays(C.clearOverlaysOfType(ov, "text"), "text"), false);
+  assert.equal(C.hasPendingOverlays(C.clearOverlaysOfType(ov, "text"), "image"), true);
+  assert.equal(C.standardFontName("times", true, true), "TimesRomanBoldItalic");
+  assert.equal(C.embeddedFontFile("dejavu", true), "DejaVuSans-Bold.ttf");
+  assert.equal(C.embeddedFontFile("helvetica", true), null);
   assert.equal(C.hasPendingForms({}), false);
   assert.equal(C.hasPendingForms({ f: {} }), false);
   assert.equal(C.hasPendingForms({ f: { name: "Ada" } }), true);
@@ -175,4 +183,46 @@ test("idsFromRanges checks grid positions or a file's original pages", () => {
   assert.match(C.idsFromRanges(pages, "9", { count: 5 }).error, /out of range/);
   assert.equal(C.shortLabel("quarterly-report.pdf", 14), "quarterly-rep…");
   assert.equal(C.shortLabel("notes.pdf"), "notes");
+});
+
+test("wrapLines breaks on width, newlines, and long words", () => {
+  const em = (s) => [...String(s)].length * 10;
+  assert.deepEqual(C.wrapLines("hello world", 80, em), ["hello", "world"]);
+  assert.deepEqual(C.wrapLines("hello world", 200, em), ["hello world"]);
+  assert.deepEqual(C.wrapLines("one\ntwo", 200, em), ["one", "two"]);
+  assert.deepEqual(C.wrapLines("one\n\ntwo", 200, em), ["one", "", "two"]);
+  assert.deepEqual(C.wrapLines("supercalifragilistic", 50, em), ["super", "calif", "ragil", "istic"]);
+  assert.deepEqual(C.wrapLines("", 80, em), [""]);
+  assert.deepEqual(C.wrapLines("Café ✓ yes", 80, em), ["Café ✓", "yes"]);
+});
+
+test("layoutTextBox aligns lines and maps onto a rotated page", () => {
+  const base = { lines: ["AA", "B"], widths: [40, 20], x: 0.1, y: 0.1, w: 0.5, size: 14, vw: 200, vh: 800, pad: 0 };
+  const left = C.layoutTextBox({ ...base, align: "left" });
+  assert.equal(left.lines[0].x, 20);
+  assert.equal(left.lines[1].x, 20);
+  assert.equal(left.lines[0].y, 800 - 80 - 14);
+  assert.equal(left.lines[1].y, 800 - 80 - 14 - 14 * 1.2);
+  assert.equal(left.box.x, 20);
+  assert.equal(left.box.w, 100);
+  assert.equal(left.box.h, 2 * 14 * 1.2);
+  const center = C.layoutTextBox({ ...base, align: "center" });
+  assert.equal(center.lines[0].x, 50);
+  assert.equal(center.lines[1].x, 60);
+  const right = C.layoutTextBox({ ...base, align: "right" });
+  assert.equal(right.lines[0].x, 80);
+  assert.equal(right.lines[1].x, 100);
+  const padded = C.layoutTextBox({ ...base, align: "right", pad: 4 });
+  assert.equal(padded.lines[0].x, 20 + 100 - 4 - 40);
+  assert.equal(C.textBoxHeight(2, 14, 1.2, 4), 2 * 14 * 1.2 + 8);
+
+  const box = { width: 200, height: 400 };
+  const vis = C.visualSize(90, box);
+  const lay = C.layoutTextBox({ lines: ["Hi"], widths: [20], x: 0.1, y: 0.1, w: 0.5, size: 14, align: "left", vw: vis.w, vh: vis.h, pad: 0 });
+  assert.deepEqual({ w: vis.w, h: vis.h }, { w: 400, h: 200 });
+  assert.equal(lay.lines[0].x, 40);
+  assert.equal(lay.lines[0].y, 200 - 20 - 14);
+  const p = C.visualToPage(90, box, lay.lines[0].x, lay.lines[0].y);
+  assert.equal(p.x, 200 - lay.lines[0].y);
+  assert.equal(p.y, lay.lines[0].x);
 });

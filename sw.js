@@ -1,5 +1,5 @@
 // Bump CACHE when shell files change so old caches are removed on activate.
-const CACHE = "pdf-tools-2026-12-04-2";
+const CACHE = "pdf-tools-2026-12-04-3";
 const SHELL = [
   "./",
   "index.html",
@@ -11,6 +11,9 @@ const SHELL = [
   "vendor/pdfjs/pdf.min.mjs",
   "vendor/pdfjs/pdf.worker.min.mjs",
   "vendor/fflate/fflate.mjs",
+  "vendor/fontkit/fontkit.umd.min.js",
+  "vendor/fonts/DejaVuSans.ttf",
+  "vendor/fonts/DejaVuSans-Bold.ttf",
   "manifest.webmanifest",
   "icons/icon.svg",
   "icons/icon-192.png",
