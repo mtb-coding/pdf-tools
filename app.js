@@ -1,0 +1,1247 @@
+import * as L from "./vendor/pdf-lib/pdf-lib.esm.min.js";
+import * as pdfjs from "./vendor/pdfjs/pdf.min.mjs";
+import { zipSync } from "./vendor/fflate/fflate.mjs";
+import * as C from "./src/core.mjs";
+import * as ops from "./src/pdfops.mjs";
+
+pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdfjs/pdf.worker.min.mjs", import.meta.url).href;
+const PDFJS_OPTS = {
+  standardFontDataUrl: new URL("./vendor/pdfjs/standard_fonts/", import.meta.url).href,
+  wasmUrl: new URL("./vendor/pdfjs/wasm/", import.meta.url).href,
+  iccUrl: new URL("./vendor/pdfjs/iccs/", import.meta.url).href,
+  isEvalSupported: false,
+  enableXfa: false,
+  verbosity: 0,
+};
+const FILE_COLORS = ["#c45d3e", "#3e8ec4", "#5a9a52", "#a35fc0", "#d39a2b", "#4aa3a0"];
+
+const $ = (s, root = document) => root.querySelector(s);
+const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+const icon = (name) => `<svg class="ic"><use href="#i-${name}"/></svg>`;
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+let seq = 0;
+const uid = (p) => `${p}${(++seq).toString(36)}`;
+
+const state = {
+  files: new Map(), // id -> { id, name, size, bytes, pjs, pageCount, color }
+  pages: [], // { id, src, index, rot }
+  selected: new Set(),
+  anchor: null,
+  base: null,
+  tool: "organize",
+  overlays: new Map(), // page id -> overlay items
+  signIndex: 0,
+  formValues: {},
+};
+const history = C.createHistory(40);
+const fieldCache = new Map();
+
+// ---------- helpers ----------
+
+let toastTimer;
+function toast(msg, { error = false, busy = false } = {}) {
+  const t = $("#toast");
+  clearTimeout(toastTimer);
+  t.className = `toast${error ? " error" : ""}`;
+  t.innerHTML = `${busy ? '<span class="spin"></span>' : ""}<span>${esc(msg)}</span>`;
+  t.hidden = false;
+  if (!busy) toastTimer = setTimeout(() => (t.hidden = true), error ? 6500 : 3500);
+}
+
+async function run(label, fn) {
+  if (document.body.classList.contains("busy")) return;
+  document.body.classList.add("busy");
+  toast(label, { busy: true });
+  try {
+    const msg = await fn();
+    if (msg) toast(msg);
+    else $("#toast").hidden = true;
+  } catch (err) {
+    console.error(err);
+    toast(err && err.userMessage ? err.userMessage : `Something went wrong: ${err && err.message ? err.message : err}`, { error: true });
+  } finally {
+    document.body.classList.remove("busy");
+  }
+}
+
+function userError(msg) {
+  const e = new Error(msg);
+  e.userMessage = msg;
+  return e;
+}
+
+function download(data, name, type) {
+  const blob = data instanceof Blob ? data : new Blob([data], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  return blob.size;
+}
+
+const getBytes = async (src) => state.files.get(src).bytes;
+const selectedIndices = () => state.pages.flatMap((p, i) => (state.selected.has(p.id) ? [i] : []));
+const radio = (name) => ($(`input[name="${name}"]:checked`) || {}).value;
+const outName = (suffix, ext = "pdf") => `${state.base || "document"}-${suffix}.${ext}`;
+
+function canvasToBytes(canvas, type, quality) {
+  return new Promise((resolve, reject) =>
+    canvas.toBlob(async (b) => (b ? resolve(new Uint8Array(await b.arrayBuffer())) : reject(new Error("Canvas export failed"))), type, quality),
+  );
+}
+
+async function loadImage(blob) {
+  const url = URL.createObjectURL(blob);
+  const img = new Image();
+  img.src = url;
+  try {
+    await img.decode();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  return img;
+}
+
+// ---------- files ----------
+
+async function registerPdf(name, bytes) {
+  const task = pdfjs.getDocument({ data: bytes.slice(), ...PDFJS_OPTS });
+  const pjs = await task.promise;
+  const id = uid("f");
+  const file = { id, name, size: bytes.length, bytes, pjs, pageCount: pjs.numPages, color: FILE_COLORS[state.files.size % FILE_COLORS.length] };
+  state.files.set(id, file);
+  return file;
+}
+
+const pagesOf = (file) => Array.from({ length: file.pageCount }, (_, i) => ({ id: uid("p"), src: file.id, index: i, rot: 0 }));
+
+function askPassword(name, retry) {
+  const dlg = $("#pw-dialog");
+  $("#pw-name").textContent = retry ? `Wrong password for ${name}. Try again.` : `${name} is locked.`;
+  $("#pw-input").value = "";
+  dlg.returnValue = "";
+  dlg.showModal();
+  return new Promise((resolve) =>
+    dlg.addEventListener("close", () => resolve(dlg.returnValue === "ok" ? $("#pw-input").value : null), { once: true }),
+  );
+}
+
+// pdf-lib cannot decrypt, so a locked file is rebuilt from page images rendered by pdf.js.
+async function openLocked(name, bytes) {
+  let password;
+  let retry = false;
+  for (;;) {
+    const task = pdfjs.getDocument({ data: bytes.slice(), password, ...PDFJS_OPTS });
+    try {
+      const pjs = await task.promise;
+      const items = [];
+      for (let i = 1; i <= pjs.numPages; i++) {
+        const page = await pjs.getPage(i);
+        const base = page.getViewport({ scale: 1 });
+        const canvas = await renderPage(page, Math.min(2, Math.sqrt(12e6 / (base.width * base.height))), page.rotate);
+        items.push({ bytes: await canvasToBytes(canvas, "image/jpeg", 0.9), type: "jpg", page: { w: base.width, h: base.height } });
+      }
+      await task.destroy();
+      const doc = await ops.imagesToDoc(L, items);
+      const file = await registerPdf(name, await doc.save());
+      file.locked = true;
+      return file;
+    } catch (err) {
+      await task.destroy().catch(() => {});
+      if (err && err.name === "PasswordException") {
+        password = await askPassword(name, retry);
+        retry = true;
+        if (password === null) throw userError(`${name} was not opened. It needs a password.`);
+        continue;
+      }
+      throw userError(`${name} could not be read. It may be damaged.`);
+    }
+  }
+}
+
+async function openPdf(name, bytes) {
+  try {
+    await L.PDFDocument.load(bytes, { updateMetadata: false });
+  } catch (err) {
+    if (ops.isEncryptedError(err)) return openLocked(name, bytes);
+    throw userError(`${name} could not be read. It may be damaged.`);
+  }
+  try {
+    return await registerPdf(name, bytes);
+  } catch {
+    throw userError(`${name} could not be read. It may be damaged.`);
+  }
+}
+
+function imageOptions() {
+  return { size: $("#img-size").value, orientation: radio("img-orient"), margin: Number($("#img-margin").value) };
+}
+
+async function imagesToFile(list) {
+  const items = [];
+  for (const { file, bytes } of list) {
+    const type = C.sniffType(bytes);
+    let img;
+    try {
+      img = await loadImage(file);
+    } catch {
+      throw userError(`${file.name} can't be read in this browser. Save it as JPG or PNG.`);
+    }
+    if ((type === "jpg" && C.jpegOrientation(bytes) === 1) || type === "png") {
+      items.push({ bytes, type, w: img.naturalWidth, h: img.naturalHeight });
+      continue;
+    }
+    // Other formats, and JPEGs with an EXIF rotation, are redrawn upright as JPEG.
+    const k = Math.min(1, 4000 / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(img.naturalWidth * k);
+    canvas.height = Math.round(img.naturalHeight * k);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    items.push({ bytes: await canvasToBytes(canvas, "image/jpeg", 0.92), type: "jpg", w: canvas.width, h: canvas.height });
+  }
+  const doc = await ops.imagesToDoc(L, items, imageOptions());
+  const name = list.length === 1 ? `${C.baseName(list[0].file.name)}.pdf` : "images.pdf";
+  return registerPdf(name, await doc.save());
+}
+
+async function openFiles(fileList) {
+  const list = [...fileList];
+  if (!list.length) return;
+  await run("Opening", async () => {
+    const pdfs = [];
+    const images = [];
+    const problems = [];
+    for (const file of list) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const type = C.sniffType(bytes);
+      if (type === "pdf") pdfs.push({ file, bytes });
+      else if (type !== "other" || file.type.startsWith("image/") || /\.(heic|heif|webp|gif|bmp)$/i.test(file.name)) images.push({ file, bytes });
+      else problems.push(`${file.name} is not a PDF or an image.`);
+    }
+    const added = [];
+    const notes = [];
+    const nameFrom = (name) => {
+      if (!state.pages.length && !added.length) state.base = C.baseName(name);
+    };
+    for (const { file, bytes } of pdfs) {
+      try {
+        const opened = await openPdf(file.name, bytes);
+        nameFrom(file.name);
+        if (opened.locked) notes.push(`${file.name} is locked, so its pages were opened as images. Its text can't be selected.`);
+        added.push(...pagesOf(opened));
+      } catch (err) {
+        problems.push(err.userMessage || err.message);
+      }
+    }
+    if (images.length) {
+      try {
+        const file = await imagesToFile(images);
+        nameFrom(images.length === 1 ? images[0].file.name : "images");
+        added.push(...pagesOf(file));
+      } catch (err) {
+        problems.push(err.userMessage || err.message);
+      }
+    }
+    if (added.length) {
+      pushHistory();
+      state.pages = [...state.pages, ...added];
+      render();
+    }
+    if (problems.length) throw userError([...problems, ...notes].join(" "));
+    if (added.length) notes.push(`Added ${added.length} page${added.length === 1 ? "" : "s"}.`);
+    return notes.join(" ");
+  });
+}
+
+// ---------- history ----------
+
+function pushHistory() {
+  history.push({ pages: state.pages, selected: [...state.selected] });
+}
+
+function undo() {
+  const snap = history.pop();
+  if (!snap) return;
+  state.pages = snap.pages;
+  state.selected = new Set(snap.selected);
+  render();
+}
+
+function commit(pages, selected = state.selected) {
+  pushHistory();
+  state.pages = pages;
+  state.selected = new Set([...selected].filter((id) => pages.some((p) => p.id === id)));
+  render();
+}
+
+// Applies a change to the whole document and swaps in the result as one new file.
+async function bake(stamp, opts = {}) {
+  const doc = await ops.assemble(L, getBytes, state.pages, opts);
+  if (stamp) await stamp(doc);
+  const bytes = await doc.save();
+  const keep = selectedIndices();
+  const file = await registerPdf(`${state.base}.pdf`, bytes);
+  pushHistory();
+  state.pages = pagesOf(file);
+  state.selected = new Set(keep.map((i) => state.pages[i] && state.pages[i].id).filter(Boolean));
+  state.formValues = {};
+  render();
+}
+
+// ---------- thumbnails ----------
+
+const thumbs = new Map(); // "src:index" -> object URL, or "" while rendering
+const queue = [];
+let active = 0;
+
+async function renderPage(page, scale, rotation) {
+  const vp = page.getViewport({ scale, rotation });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.floor(vp.width));
+  canvas.height = Math.max(1, Math.floor(vp.height));
+  await page.render({ canvas, viewport: vp }).promise;
+  return canvas;
+}
+
+function requestThumb(p) {
+  const key = `${p.src}:${p.index}`;
+  if (thumbs.has(key)) return thumbs.get(key);
+  thumbs.set(key, "");
+  queue.push({ key, src: p.src, index: p.index });
+  pump();
+  return "";
+}
+
+function pump() {
+  while (active < 2 && queue.length) {
+    const job = queue.shift();
+    active++;
+    renderThumb(job)
+      .catch((err) => console.error(err))
+      .finally(() => {
+        active--;
+        pump();
+      });
+  }
+}
+
+async function renderThumb({ key, src, index }) {
+  const file = state.files.get(src);
+  if (!file) return;
+  const page = await file.pjs.getPage(index + 1);
+  const base = page.getViewport({ scale: 1 });
+  const target = 200 * Math.min(2, window.devicePixelRatio || 1);
+  const canvas = await renderPage(page, target / Math.max(base.width, base.height), page.rotate);
+  const blob = await new Promise((r) => canvas.toBlob(r, "image/jpeg", 0.85));
+  const url = URL.createObjectURL(blob);
+  thumbs.set(key, url);
+  for (const img of $$(`img[data-key="${key}"]`)) img.src = url;
+}
+
+// ---------- rendering ----------
+
+const grid = $("#grid");
+const thumbEls = new Map();
+
+function makeThumb(p) {
+  const el = document.createElement("div");
+  el.className = "thumb";
+  el.dataset.id = p.id;
+  el.tabIndex = 0;
+  el.setAttribute("role", "button");
+  el.innerHTML = `<div class="sheet"><img alt="" draggable="false"></div><div class="meta"><span class="dot" hidden></span><span class="num"></span></div><span class="tick">${icon("check")}</span>`;
+  return el;
+}
+
+function renderGrid() {
+  const multi = new Set(state.pages.map((p) => p.src)).size > 1;
+  const live = new Set();
+  state.pages.forEach((p, i) => {
+    live.add(p.id);
+    let el = thumbEls.get(p.id);
+    if (!el) {
+      el = makeThumb(p);
+      thumbEls.set(p.id, el);
+    }
+    const img = el.querySelector("img");
+    const key = `${p.src}:${p.index}`;
+    if (img.dataset.key !== key) {
+      img.dataset.key = key;
+      const url = requestThumb(p);
+      if (url) img.src = url;
+      else img.removeAttribute("src");
+    }
+    img.style.transform = p.rot ? `rotate(${p.rot}deg)` : "";
+    el.querySelector(".num").textContent = i + 1;
+    const dot = el.querySelector(".dot");
+    dot.hidden = !multi;
+    dot.style.setProperty("--c", state.files.get(p.src).color);
+    const sel = state.selected.has(p.id);
+    el.classList.toggle("sel", sel);
+    el.setAttribute("aria-pressed", String(sel));
+    el.setAttribute("aria-label", `Page ${i + 1}${p.rot ? `, rotated ${p.rot} degrees` : ""}`);
+    if (grid.children[i] !== el) grid.insertBefore(el, grid.children[i] || null);
+  });
+  for (const [id, el] of thumbEls) {
+    if (!live.has(id)) {
+      el.remove();
+      thumbEls.delete(id);
+    }
+  }
+}
+
+function renderFiles() {
+  const used = [...new Set(state.pages.map((p) => p.src))];
+  const multi = used.length > 1;
+  $("#files").innerHTML = used
+    .map((id) => {
+      const f = state.files.get(id);
+      const count = state.pages.filter((p) => p.src === id).length;
+      return `<span class="chip">${multi ? `<span class="dot" style="--c:${f.color}"></span>` : ""}<span class="name" title="${esc(f.name)}">${esc(f.name)}</span><span class="meta">${count} p · ${C.formatBytes(f.size)}</span><button type="button" data-remove="${id}" aria-label="Remove ${esc(f.name)}">${icon("x")}</button></span>`;
+    })
+    .join("");
+}
+
+function render() {
+  const has = state.pages.length > 0;
+  $("#empty").hidden = has;
+  $("#selbar").hidden = !has;
+  $("#save").disabled = !has;
+  $("#undo").disabled = history.size === 0;
+  const n = state.selected.size;
+  $("#sel-count").textContent = `${state.pages.length} page${state.pages.length === 1 ? "" : "s"}${n ? ` · ${n} selected` : ""}`;
+  $$("[data-act]").forEach((b) => (b.disabled = n === 0));
+  $("#sel-none").hidden = n === 0;
+  renderFiles();
+  const signing = state.tool === "sign" && has;
+  grid.hidden = signing;
+  $("#editor").hidden = !signing;
+  renderGrid();
+  updateSplitInfo();
+  if (signing) renderEditor();
+  if (state.tool === "forms") renderForms();
+}
+
+// ---------- tools ----------
+
+function setTool(tool) {
+  state.tool = tool;
+  for (const b of $$(".tools button")) b.setAttribute("aria-selected", String(b.dataset.tool === tool));
+  for (const s of $$("[data-panel]")) s.hidden = s.dataset.panel !== tool;
+  if (tool === "sign") {
+    const first = selectedIndices()[0];
+    if (first !== undefined) state.signIndex = first;
+  }
+  render();
+}
+
+function needPages() {
+  if (!state.pages.length) throw userError("Open a PDF first.");
+}
+
+function splitGroups() {
+  const n = state.pages.length;
+  const mode = radio("split-mode");
+  if (mode === "selected") {
+    const sel = selectedIndices();
+    return sel.length ? { groups: [sel], single: true } : { error: "Select pages first." };
+  }
+  if (mode === "each") return { groups: C.chunk(n, 1) };
+  if (mode === "every") {
+    const k = Math.floor(Number($("#split-n").value));
+    return k >= 1 ? { groups: C.chunk(n, k) } : { error: "Enter a number of pages." };
+  }
+  return C.parseRanges($("#split-ranges").value, n);
+}
+
+function updateSplitInfo() {
+  const mode = radio("split-mode");
+  for (const el of $$("[data-when]")) el.hidden = el.dataset.when !== mode;
+  const info = $("#split-info");
+  if (!state.pages.length) {
+    info.textContent = "";
+    return;
+  }
+  const r = splitGroups();
+  info.classList.toggle("error", Boolean(r.error) && !(mode === "ranges" && !$("#split-ranges").value.trim()));
+  info.textContent = r.error ? (mode === "ranges" && !$("#split-ranges").value.trim() ? "" : r.error) : r.single ? `${r.groups[0].length} pages in one PDF` : `${r.groups.length} PDF${r.groups.length === 1 ? "" : "s"}`;
+}
+
+async function doSplit() {
+  needPages();
+  const r = splitGroups();
+  if (r.error) throw userError(r.error);
+  const doc = await ops.assemble(L, getBytes, state.pages);
+  const parts = await ops.splitDoc(L, doc, r.groups);
+  if (r.single) {
+    const size = download(parts[0], outName("extract"), "application/pdf");
+    return `Saved ${outName("extract")} (${C.formatBytes(size)})`;
+  }
+  if (parts.length === 1) {
+    const name = outName(C.groupLabel(r.groups[0]));
+    download(parts[0], name, "application/pdf");
+    return `Saved ${name}`;
+  }
+  const entries = {};
+  parts.forEach((bytes, i) => {
+    let name = outName(C.groupLabel(r.groups[i]));
+    if (entries[name]) name = outName(`${C.groupLabel(r.groups[i])}-${i + 1}`);
+    entries[name] = [bytes, { level: 0 }];
+  });
+  const size = download(zipSync(entries), outName("split", "zip"), "application/zip");
+  return `Saved ${parts.length} PDFs in ${outName("split", "zip")} (${C.formatBytes(size)})`;
+}
+
+async function doToImages() {
+  needPages();
+  const fmt = radio("img-format");
+  const scale = Number(radio("img-scale"));
+  const idx = radio("img-pages") === "selected" ? selectedIndices() : state.pages.map((_, i) => i);
+  if (!idx.length) throw userError("Select pages first.");
+  const type = fmt === "png" ? "image/png" : "image/jpeg";
+  const out = [];
+  for (const i of idx) {
+    const p = state.pages[i];
+    const page = await state.files.get(p.src).pjs.getPage(p.index + 1);
+    const base = page.getViewport({ scale: 1 });
+    // Stay under the 16.7 MP canvas limit in iOS Safari.
+    const s = Math.min(scale, Math.sqrt(16e6 / (base.width * base.height)));
+    const canvas = await renderPage(page, s, (page.rotate + p.rot) % 360);
+    if (fmt === "jpg") {
+      const flat = document.createElement("canvas");
+      flat.width = canvas.width;
+      flat.height = canvas.height;
+      const ctx = flat.getContext("2d");
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, flat.width, flat.height);
+      ctx.drawImage(canvas, 0, 0);
+      out.push([`${state.base}-p${i + 1}.jpg`, await canvasToBytes(flat, type, 0.92)]);
+    } else {
+      out.push([`${state.base}-p${i + 1}.png`, await canvasToBytes(canvas, type)]);
+    }
+  }
+  if (out.length === 1) {
+    download(out[0][1], out[0][0], type);
+    return `Saved ${out[0][0]}`;
+  }
+  const entries = Object.fromEntries(out.map(([n, b]) => [n, [b, { level: 0 }]]));
+  const size = download(zipSync(entries), outName("images", "zip"), "application/zip");
+  return `Saved ${out.length} images in ${outName("images", "zip")} (${C.formatBytes(size)})`;
+}
+
+async function doNumbers() {
+  needPages();
+  const opts = {
+    pos: radio("num-pos"),
+    format: $("#num-format").value,
+    start: Math.floor(Number($("#num-start").value) || 0),
+    size: Math.min(48, Math.max(6, Number($("#num-size").value) || 11)),
+    skipFirst: $("#num-skip").checked,
+  };
+  await bake((doc) => ops.stampNumbers(L, doc, opts));
+  return "Page numbers added";
+}
+
+async function doWatermark() {
+  needPages();
+  const text = $("#wm-text").value.trim();
+  if (!text) throw userError("Enter watermark text.");
+  let only = null;
+  if (radio("wm-pages") === "selected") {
+    only = selectedIndices();
+    if (!only.length) throw userError("Select pages first.");
+  }
+  const opts = {
+    text,
+    size: Number($("#wm-size").value),
+    opacity: Number($("#wm-op").value) / 100,
+    angle: Number($("#wm-angle").value),
+    color: $("#wm-color").value,
+    only,
+  };
+  await bake((doc) => ops.stampWatermark(L, doc, opts));
+  return "Watermark added";
+}
+
+async function doSave() {
+  needPages();
+  const doc = await ops.assemble(L, getBytes, state.pages);
+  const name = outName("edited");
+  const size = download(await doc.save(), name, "application/pdf");
+  return `Saved ${name} (${C.formatBytes(size)})`;
+}
+
+// ---------- page grid interaction ----------
+
+function toggle(id, shift) {
+  if (shift && state.anchor) {
+    for (const r of C.rangeIds(state.pages, state.anchor, id)) state.selected.add(r);
+  } else if (state.selected.has(id)) {
+    state.selected.delete(id);
+  } else {
+    state.selected.add(id);
+  }
+  state.anchor = id;
+  render();
+}
+
+function act(kind) {
+  const ids = [...state.selected];
+  if (!ids.length) return;
+  if (kind === "rotl") commit(C.rotatePages(state.pages, ids, -90));
+  else if (kind === "rotr") commit(C.rotatePages(state.pages, ids, 90));
+  else if (kind === "del") commit(C.deletePages(state.pages, ids), []);
+  else if (kind === "dup") {
+    const r = C.duplicatePages(state.pages, ids, () => uid("p"));
+    commit(r.pages, r.added);
+  }
+}
+
+let drag = null;
+
+function dragStart() {
+  drag.started = true;
+  const ids = state.selected.has(drag.id) ? state.pages.filter((p) => state.selected.has(p.id)).map((p) => p.id) : [drag.id];
+  drag.ids = ids;
+  for (const id of ids) thumbEls.get(id).classList.add("dragging");
+  const ghost = document.createElement("div");
+  ghost.className = "ghost";
+  const src = drag.el.querySelector("img").src;
+  ghost.innerHTML = `${src ? `<img src="${src}" alt="">` : ""}${ids.length > 1 ? `<b>${ids.length}</b>` : ""}`;
+  document.body.append(ghost);
+  drag.ghost = ghost;
+  drag.bar = document.createElement("div");
+  drag.bar.className = "insert-bar";
+  drag.bar.hidden = true;
+  grid.append(drag.bar);
+  document.body.classList.add("dragging-pages");
+  try {
+    grid.setPointerCapture(drag.pointerId);
+  } catch {}
+  if (navigator.vibrate) navigator.vibrate(8);
+  dragMove(drag.lastX, drag.lastY);
+  scrollLoop();
+}
+
+function dragMove(x, y) {
+  drag.lastX = x;
+  drag.lastY = y;
+  drag.ghost.style.left = `${x}px`;
+  drag.ghost.style.top = `${y}px`;
+  const hit = document.elementFromPoint(x, y);
+  const target = hit && hit.closest(".thumb");
+  if (!target || target === drag.bar) return;
+  const r = target.getBoundingClientRect();
+  const before = x < r.left + r.width / 2;
+  const i = state.pages.findIndex((p) => p.id === target.dataset.id);
+  drag.insertAt = i + (before ? 0 : 1);
+  const g = grid.getBoundingClientRect();
+  drag.bar.hidden = false;
+  drag.bar.style.left = `${(before ? r.left - 7 : r.right + 3) - g.left}px`;
+  drag.bar.style.top = `${r.top - g.top + 8}px`;
+  drag.bar.style.height = `${r.height - 16}px`;
+}
+
+function scrollLoop() {
+  if (!drag || !drag.started) return;
+  const edge = 70;
+  const y = drag.lastY;
+  const dy = y < edge ? -12 : y > window.innerHeight - edge ? 12 : 0;
+  if (dy) {
+    window.scrollBy(0, dy);
+    dragMove(drag.lastX, drag.lastY);
+  }
+  requestAnimationFrame(scrollLoop);
+}
+
+function dragEnd(drop) {
+  const d = drag;
+  drag = null;
+  clearTimeout(d.timer);
+  if (!d.started) return;
+  d.ghost.remove();
+  d.bar.remove();
+  document.body.classList.remove("dragging-pages");
+  for (const id of d.ids) thumbEls.get(id)?.classList.remove("dragging");
+  if (drop && d.insertAt !== undefined) {
+    const moved = C.movePages(state.pages, d.ids, d.insertAt);
+    if (moved.some((p, i) => p !== state.pages[i])) commit(moved);
+  }
+}
+
+grid.addEventListener("pointerdown", (e) => {
+  const el = e.target.closest(".thumb");
+  if (!el || e.button > 0 || drag) return;
+  drag = { id: el.dataset.id, el, x0: e.clientX, y0: e.clientY, lastX: e.clientX, lastY: e.clientY, pointerId: e.pointerId, touch: e.pointerType !== "mouse", started: false, shift: e.shiftKey || e.metaKey || e.ctrlKey };
+  if (drag.touch) drag.timer = setTimeout(() => drag && !drag.started && dragStart(), 320);
+});
+window.addEventListener("pointermove", (e) => {
+  if (!drag || e.pointerId !== drag.pointerId) return;
+  const dist = Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0);
+  drag.lastX = e.clientX;
+  drag.lastY = e.clientY;
+  if (!drag.started) {
+    if (!drag.touch && dist > 6) dragStart();
+    else if (drag.touch && dist > 10) dragEnd(false);
+    return;
+  }
+  dragMove(e.clientX, e.clientY);
+});
+window.addEventListener("pointerup", (e) => {
+  if (!drag || e.pointerId !== drag.pointerId) return;
+  const tap = !drag.started;
+  const { id, shift } = drag;
+  dragEnd(true);
+  if (tap) toggle(id, shift || e.shiftKey);
+});
+window.addEventListener("pointercancel", () => drag && dragEnd(false));
+// Once a drag starts, stop the page from scrolling under the finger.
+document.addEventListener("touchmove", (e) => drag && drag.started && e.preventDefault(), { passive: false });
+grid.addEventListener("contextmenu", (e) => e.target.closest(".thumb") && e.preventDefault());
+
+grid.addEventListener("keydown", (e) => {
+  const el = e.target.closest(".thumb");
+  if (!el) return;
+  const i = state.pages.findIndex((p) => p.id === el.dataset.id);
+  if (e.key === " " || e.key === "Enter") {
+    e.preventDefault();
+    toggle(el.dataset.id, e.shiftKey);
+  } else if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    e.preventDefault();
+    const ids = state.selected.has(el.dataset.id) ? [...state.selected] : [el.dataset.id];
+    commit(C.movePages(state.pages, ids, e.key === "ArrowLeft" ? Math.max(0, i - 1) : i + 2));
+    thumbEls.get(el.dataset.id)?.focus();
+  } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    grid.children[i + (e.key === "ArrowLeft" ? -1 : 1)]?.focus();
+  }
+});
+
+// ---------- sign editor ----------
+
+const stage = $("#stage");
+const layer = $("#layer");
+let editorToken = 0;
+let activeOv = null;
+let pageFrame = null; // { vw, vh } of the page in the editor, in points
+
+const currentPage = () => state.pages[Math.min(state.signIndex, state.pages.length - 1)];
+const itemsFor = (p) => {
+  if (!state.overlays.has(p.id)) state.overlays.set(p.id, []);
+  return state.overlays.get(p.id);
+};
+
+async function renderEditor() {
+  const token = ++editorToken;
+  state.signIndex = Math.max(0, Math.min(state.signIndex, state.pages.length - 1));
+  const p = currentPage();
+  $("#sign-page").textContent = `Page ${state.signIndex + 1} of ${state.pages.length}`;
+  $("#sign-prev").disabled = state.signIndex === 0;
+  $("#sign-next").disabled = state.signIndex >= state.pages.length - 1;
+  const page = await state.files.get(p.src).pjs.getPage(p.index + 1);
+  if (token !== editorToken) return;
+  const rotation = (page.rotate + p.rot) % 360;
+  const base = page.getViewport({ scale: 1, rotation });
+  const avail = Math.min($("#editor").clientWidth || 600, 900);
+  const cssW = Math.max(200, avail);
+  const k = cssW / base.width;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const canvas = await renderPage(page, k * dpr, rotation);
+  if (token !== editorToken) return;
+  const shown = $("#sign-canvas");
+  shown.width = canvas.width;
+  shown.height = canvas.height;
+  shown.getContext("2d").drawImage(canvas, 0, 0);
+  shown.style.width = `${cssW}px`;
+  shown.style.height = `${(cssW * base.height) / base.width}px`;
+  stage.style.setProperty("--k", k);
+  pageFrame = { vw: base.width, vh: base.height, pageId: p.id };
+  renderOverlays();
+}
+
+function renderOverlays() {
+  const p = currentPage();
+  layer.innerHTML = "";
+  for (const it of itemsFor(p)) {
+    const el = document.createElement("div");
+    el.className = `ov${it.type === "image" ? " img" : ""}${it.id === activeOv ? " on" : ""}`;
+    el.dataset.oid = it.id;
+    el.style.left = `${it.x * 100}%`;
+    el.style.top = `${it.y * 100}%`;
+    if (it.type === "image") {
+      el.style.width = `${it.w * 100}%`;
+      el.style.height = `${it.h * 100}%`;
+      el.innerHTML = `<img src="${it.url}" alt="">`;
+      el.insertAdjacentHTML("beforeend", `<span class="ov-handle ov-size" aria-hidden="true">${icon("resize")}</span>`);
+    } else {
+      el.innerHTML = `<div class="ov-text" contenteditable="true" spellcheck="false"></div><span class="ov-handle ov-move" aria-hidden="true">${icon("move")}</span>`;
+      const t = el.firstElementChild;
+      t.textContent = it.text;
+      t.style.setProperty("--size", it.size);
+      t.style.setProperty("--color", it.color);
+    }
+    el.insertAdjacentHTML("beforeend", `<button type="button" class="ov-handle ov-del" aria-label="Remove">${icon("x")}</button>`);
+    layer.append(el);
+  }
+  syncProps();
+}
+
+function findOv(id) {
+  return itemsFor(currentPage()).find((o) => o.id === id);
+}
+
+function selectOv(id) {
+  activeOv = id;
+  for (const el of $$(".ov", layer)) el.classList.toggle("on", el.dataset.oid === id);
+  syncProps();
+}
+
+function syncProps() {
+  const it = activeOv && findOv(activeOv);
+  const show = Boolean(it && it.type === "text");
+  $("#ov-props").hidden = !show;
+  if (show) {
+    $("#ov-size").value = it.size;
+    $("#ov-color").value = it.color;
+  }
+}
+
+function addText(x, y) {
+  const it = { id: uid("o"), type: "text", x, y, w: 0.2, h: 0.03, text: "", size: 14, color: "#1b1b1b" };
+  itemsFor(currentPage()).push(it);
+  activeOv = it.id;
+  renderOverlays();
+  $(`.ov[data-oid="${it.id}"] .ov-text`, layer).focus();
+}
+
+let ovDrag = null;
+let tapStart = null;
+layer.addEventListener("pointerdown", (e) => {
+  const el = e.target.closest(".ov");
+  if (!el) {
+    tapStart = { x: e.clientX, y: e.clientY, id: e.pointerId };
+    return;
+  }
+  const it = findOv(el.dataset.oid);
+  if (!it) return;
+  if (e.target.closest(".ov-del")) {
+    e.preventDefault();
+    const list = itemsFor(currentPage());
+    list.splice(list.indexOf(it), 1);
+    activeOv = null;
+    renderOverlays();
+    return;
+  }
+  selectOv(it.id);
+  const resize = Boolean(e.target.closest(".ov-size"));
+  if (e.target.closest(".ov-text")) return;
+  e.preventDefault();
+  const rect = layer.getBoundingClientRect();
+  ovDrag = { it, el, resize, x0: e.clientX, y0: e.clientY, ox: it.x, oy: it.y, ow: it.w, oh: it.h, rect, id: e.pointerId };
+  layer.setPointerCapture(e.pointerId);
+});
+layer.addEventListener("pointermove", (e) => {
+  if (!ovDrag || e.pointerId !== ovDrag.id) return;
+  const { it, el, rect } = ovDrag;
+  const dx = (e.clientX - ovDrag.x0) / rect.width;
+  const dy = (e.clientY - ovDrag.y0) / rect.height;
+  if (ovDrag.resize) {
+    const w = Math.max(0.04, Math.min(1 - it.x, ovDrag.ow + dx));
+    it.w = w;
+    it.h = (w * ovDrag.oh) / ovDrag.ow;
+    el.style.width = `${it.w * 100}%`;
+    el.style.height = `${it.h * 100}%`;
+  } else {
+    const w = el.offsetWidth / rect.width;
+    const h = el.offsetHeight / rect.height;
+    it.x = Math.max(0, Math.min(1 - w, ovDrag.ox + dx));
+    it.y = Math.max(0, Math.min(1 - h, ovDrag.oy + dy));
+    el.style.left = `${it.x * 100}%`;
+    el.style.top = `${it.y * 100}%`;
+  }
+});
+const endOv = () => (ovDrag = null);
+layer.addEventListener("pointerup", (e) => {
+  endOv();
+  if (!tapStart || tapStart.id !== e.pointerId) return;
+  const moved = Math.hypot(e.clientX - tapStart.x, e.clientY - tapStart.y);
+  tapStart = null;
+  if (moved > 8) return;
+  if (activeOv) {
+    selectOv(null);
+    return;
+  }
+  const rect = layer.getBoundingClientRect();
+  addText((e.clientX - rect.left) / rect.width, Math.max(0, (e.clientY - rect.top) / rect.height - 0.012));
+});
+layer.addEventListener("pointercancel", () => {
+  endOv();
+  tapStart = null;
+});
+layer.addEventListener("input", (e) => {
+  const el = e.target.closest(".ov");
+  const it = el && findOv(el.dataset.oid);
+  if (!it) return;
+  it.text = e.target.innerText.replace(/\n$/, "");
+  if (!it.text) e.target.textContent = "";
+});
+layer.addEventListener("focusin", (e) => {
+  const el = e.target.closest(".ov");
+  if (el) selectOv(el.dataset.oid);
+});
+
+$("#ov-size").addEventListener("input", (e) => {
+  const it = activeOv && findOv(activeOv);
+  if (!it) return;
+  it.size = Math.min(72, Math.max(6, Number(e.target.value) || 14));
+  $(`.ov[data-oid="${it.id}"] .ov-text`, layer)?.style.setProperty("--size", it.size);
+});
+$("#ov-color").addEventListener("input", (e) => {
+  const it = activeOv && findOv(activeOv);
+  if (!it) return;
+  it.color = e.target.value;
+  $(`.ov[data-oid="${it.id}"] .ov-text`, layer)?.style.setProperty("--color", it.color);
+});
+
+async function doSign() {
+  needPages();
+  const map = {};
+  state.pages.forEach((p, i) => {
+    const items = (state.overlays.get(p.id) || []).filter((o) => o.type === "image" || o.text.trim());
+    if (items.length) map[i] = items;
+  });
+  if (!Object.keys(map).length) throw userError("Add text or a signature first.");
+  await bake((doc) => ops.stampOverlays(L, doc, map));
+  state.overlays.clear();
+  activeOv = null;
+  render();
+  return "Added to the PDF";
+}
+
+// ---------- signature pad ----------
+
+const pad = $("#pad");
+const padCtx = pad.getContext("2d");
+let padInk = false;
+let padImage = null; // uploaded image bytes as PNG source canvas
+let padLast = null;
+
+function openPad() {
+  const dlg = $("#pad-dialog");
+  dlg.showModal();
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
+  pad.width = Math.round(pad.clientWidth * dpr);
+  pad.height = Math.round(pad.clientHeight * dpr);
+  clearPad();
+}
+
+function clearPad() {
+  padCtx.clearRect(0, 0, pad.width, pad.height);
+  padInk = false;
+  padImage = null;
+  $("#pad-img").hidden = true;
+}
+
+function padPoint(e) {
+  const r = pad.getBoundingClientRect();
+  return { x: ((e.clientX - r.left) / r.width) * pad.width, y: ((e.clientY - r.top) / r.height) * pad.height };
+}
+
+pad.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  pad.setPointerCapture(e.pointerId);
+  padLast = padPoint(e);
+  const dpr = pad.width / pad.clientWidth;
+  padCtx.strokeStyle = radio("ink");
+  padCtx.fillStyle = radio("ink");
+  padCtx.lineWidth = 2.6 * dpr;
+  padCtx.lineCap = "round";
+  padCtx.lineJoin = "round";
+  padCtx.beginPath();
+  padCtx.arc(padLast.x, padLast.y, padCtx.lineWidth / 2, 0, Math.PI * 2);
+  padCtx.fill();
+  padInk = true;
+});
+pad.addEventListener("pointermove", (e) => {
+  if (!padLast) return;
+  const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+  for (const ev of events.length ? events : [e]) {
+    const pt = padPoint(ev);
+    const mid = { x: (padLast.x + pt.x) / 2, y: (padLast.y + pt.y) / 2 };
+    padCtx.beginPath();
+    padCtx.moveTo(padLast.mx ?? padLast.x, padLast.my ?? padLast.y);
+    padCtx.quadraticCurveTo(padLast.x, padLast.y, mid.x, mid.y);
+    padCtx.stroke();
+    padLast = { ...pt, mx: mid.x, my: mid.y };
+  }
+});
+const padUp = () => (padLast = null);
+pad.addEventListener("pointerup", padUp);
+pad.addEventListener("pointercancel", padUp);
+
+function trimCanvas(src) {
+  const { width, height } = src;
+  const data = src.getContext("2d").getImageData(0, 0, width, height).data;
+  let x0 = width;
+  let y0 = height;
+  let x1 = -1;
+  let y1 = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (data[(y * width + x) * 4 + 3] > 8) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+    }
+  }
+  if (x1 < 0) return null;
+  const pad2 = 6;
+  x0 = Math.max(0, x0 - pad2);
+  y0 = Math.max(0, y0 - pad2);
+  x1 = Math.min(width - 1, x1 + pad2);
+  y1 = Math.min(height - 1, y1 + pad2);
+  const out = document.createElement("canvas");
+  out.width = x1 - x0 + 1;
+  out.height = y1 - y0 + 1;
+  out.getContext("2d").drawImage(src, x0, y0, out.width, out.height, 0, 0, out.width, out.height);
+  return out;
+}
+
+async function addSignature() {
+  const source = padImage || (padInk ? trimCanvas(pad) : null);
+  if (!source) {
+    toast("Draw a signature or pick an image.", { error: true });
+    return;
+  }
+  const png = await canvasToBytes(source, "image/png");
+  const url = URL.createObjectURL(new Blob([png], { type: "image/png" }));
+  const { vw, vh } = pageFrame || { vw: 612, vh: 792 };
+  const w = 0.32;
+  const h = Math.min(0.4, (w * vw * source.height) / source.width / vh);
+  const it = { id: uid("o"), type: "image", png, url, x: 0.55, y: 0.78, w: (h * vh * source.width) / source.height / vw, h };
+  itemsFor(currentPage()).push(it);
+  activeOv = it.id;
+  $("#pad-dialog").close();
+  renderOverlays();
+}
+
+$("#sig-input").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  try {
+    const img = await loadImage(f);
+    const k = Math.min(1, 1200 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.naturalWidth * k);
+    c.height = Math.round(img.naturalHeight * k);
+    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    padImage = c;
+    const shown = $("#pad-img");
+    shown.src = c.toDataURL("image/png");
+    shown.hidden = false;
+  } catch {
+    toast(`${f.name} can't be read. Use a JPG or PNG.`, { error: true });
+  }
+});
+
+// ---------- forms ----------
+
+async function fieldsFor(src) {
+  if (!fieldCache.has(src)) {
+    let list = [];
+    try {
+      list = ops.listFields(L, await L.PDFDocument.load(state.files.get(src).bytes, { updateMetadata: false }));
+    } catch {}
+    fieldCache.set(src, list);
+  }
+  return fieldCache.get(src);
+}
+
+const shortName = (name) => name.split(".").pop().replace(/\[\d+\]/g, "") || name;
+
+let formsToken = 0;
+async function renderForms() {
+  const token = ++formsToken;
+  const box = $("#form-fields");
+  const srcs = [...new Set(state.pages.map((p) => p.src))];
+  const groups = [];
+  for (const src of srcs) {
+    const fields = await fieldsFor(src);
+    if (fields.length) groups.push({ src, fields });
+  }
+  if (token !== formsToken) return;
+  const has = groups.length > 0;
+  $("#form-go").disabled = !has;
+  $("#form-flatten").closest(".check").hidden = !has;
+  if (!has) {
+    box.innerHTML = `<p class="hint">${state.pages.length ? "No form fields in these pages." : "Open a PDF with form fields."}</p>`;
+    return;
+  }
+  const multi = groups.length > 1;
+  box.innerHTML = groups
+    .map(({ src, fields }) => {
+      const vals = state.formValues[src] || {};
+      const rows = fields.map((f) => {
+        const v = f.name in vals ? vals[f.name] : f.value;
+        const attrs = `data-src="${src}" data-name="${esc(f.name)}" title="${esc(f.name)}"`;
+        const label = esc(shortName(f.name));
+        if (f.type === "checkbox") return `<label class="check"><input type="checkbox" ${attrs} ${v ? "checked" : ""}><span>${label}</span></label>`;
+        if (f.type === "dropdown" || f.type === "radio") {
+          const opts = ["", ...f.options].map((o) => `<option value="${esc(o)}" ${o === v ? "selected" : ""}>${esc(o || "None")}</option>`).join("");
+          return `<label class="field">${label}<select ${attrs}>${opts}</select></label>`;
+        }
+        if (f.multiline) return `<label class="field">${label}<textarea ${attrs}>${esc(v)}</textarea></label>`;
+        return `<label class="field">${label}<input type="text" ${attrs} value="${esc(v)}" autocomplete="off"></label>`;
+      });
+      return `${multi ? `<h3>${esc(state.files.get(src).name)}</h3>` : ""}${rows.join("")}`;
+    })
+    .join("");
+}
+
+$("#form-fields").addEventListener("input", (e) => {
+  const el = e.target;
+  if (!el.dataset.src) return;
+  const vals = (state.formValues[el.dataset.src] ||= {});
+  vals[el.dataset.name] = el.type === "checkbox" ? el.checked : el.value;
+});
+
+async function doForms() {
+  needPages();
+  const flatten = $("#form-flatten").checked;
+  if (!Object.keys(state.formValues).length && !flatten) throw userError("Change a field first.");
+  await bake(null, { forms: state.formValues, flatten });
+  return flatten ? "Form filled and flattened" : "Form filled";
+}
+
+// ---------- wiring ----------
+
+$("#open").addEventListener("click", () => $("#file-input").click());
+$("#empty").addEventListener("click", () => $("#file-input").click());
+$("#file-input").addEventListener("change", (e) => {
+  const files = [...e.target.files];
+  e.target.value = "";
+  openFiles(files);
+});
+$("#img-add").addEventListener("click", () => $("#image-input").click());
+$("#image-input").addEventListener("change", (e) => {
+  const files = [...e.target.files];
+  e.target.value = "";
+  openFiles(files);
+});
+$("#save").addEventListener("click", () => run("Saving", doSave));
+$("#undo").addEventListener("click", undo);
+$("#sel-all").addEventListener("click", () => {
+  state.selected = new Set(state.pages.map((p) => p.id));
+  render();
+});
+$("#sel-none").addEventListener("click", () => {
+  state.selected.clear();
+  render();
+});
+for (const b of $$("[data-act]")) b.addEventListener("click", () => act(b.dataset.act));
+for (const b of $$(".tools button")) b.addEventListener("click", () => setTool(b.dataset.tool));
+$("#files").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-remove]");
+  if (b) commit(state.pages.filter((p) => p.src !== b.dataset.remove));
+});
+
+for (const el of $$('input[name="split-mode"], #split-n, #split-ranges')) el.addEventListener("input", updateSplitInfo);
+$("#split-go").addEventListener("click", () => run("Splitting", doSplit));
+$("#toimg-go").addEventListener("click", () => run("Rendering", doToImages));
+$("#num-go").addEventListener("click", () => run("Adding numbers", doNumbers));
+$("#wm-go").addEventListener("click", () => run("Adding watermark", doWatermark));
+$("#sign-go").addEventListener("click", () => run("Applying", doSign));
+$("#form-go").addEventListener("click", () => run("Filling form", doForms));
+$("#img-size").addEventListener("change", () => ($("#img-orient-field").hidden = $("#img-size").value === "fit"));
+$("#img-orient-field").hidden = true;
+
+const bindOut = (id, out, fmt) => {
+  const input = $(id);
+  const sync = () => ($(out).textContent = fmt(input.value));
+  input.addEventListener("input", sync);
+  sync();
+};
+bindOut("#wm-size", "#wm-size-out", (v) => v);
+bindOut("#wm-op", "#wm-op-out", (v) => `${v}%`);
+bindOut("#wm-angle", "#wm-angle-out", (v) => `${v}°`);
+
+$("#sign-prev").addEventListener("click", () => {
+  state.signIndex--;
+  activeOv = null;
+  renderEditor();
+});
+$("#sign-next").addEventListener("click", () => {
+  state.signIndex++;
+  activeOv = null;
+  renderEditor();
+});
+$("#add-text").addEventListener("click", () => addText(0.1, 0.1));
+$("#add-sig").addEventListener("click", openPad);
+$("#pad-clear").addEventListener("click", clearPad);
+$("#pad-cancel").addEventListener("click", () => $("#pad-dialog").close());
+$("#pw-cancel").addEventListener("click", () => $("#pw-dialog").close("cancel"));
+$("#pad-ok").addEventListener("click", addSignature);
+$("#pad-upload").addEventListener("click", () => $("#sig-input").click());
+
+let resizeTimer;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => state.tool === "sign" && state.pages.length && renderEditor(), 150);
+});
+
+// Drag and drop files anywhere on the page.
+let dragDepth = 0;
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+window.addEventListener("dragenter", (e) => {
+  if (!hasFiles(e)) return;
+  dragDepth++;
+  $("#veil").hidden = false;
+});
+window.addEventListener("dragleave", (e) => {
+  if (!hasFiles(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) $("#veil").hidden = true;
+});
+window.addEventListener("dragover", (e) => hasFiles(e) && e.preventDefault());
+window.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  $("#veil").hidden = true;
+  openFiles(e.dataTransfer.files);
+});
+
+document.addEventListener("keydown", (e) => {
+  const t = e.target;
+  if (t.closest && t.closest("input, textarea, select, [contenteditable], dialog")) return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === "z") {
+    e.preventDefault();
+    undo();
+  } else if (mod && e.key.toLowerCase() === "a" && state.pages.length && state.tool !== "sign") {
+    e.preventDefault();
+    state.selected = new Set(state.pages.map((p) => p.id));
+    render();
+  } else if ((e.key === "Delete" || e.key === "Backspace") && state.selected.size && state.tool === "organize") {
+    e.preventDefault();
+    act("del");
+  } else if (e.key === "Escape" && state.selected.size) {
+    state.selected.clear();
+    render();
+  }
+});
+
+render();
+
+if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+  navigator.serviceWorker.register("./sw.js").catch(() => {});
+}

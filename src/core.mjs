@@ -1,0 +1,300 @@
+// Pure logic with no DOM or PDF library access, so it runs under node --test.
+
+/** @typedef {{ id: string, src: string, index: number, rot: number }} PageRef */
+
+export const PAGE_SIZES = {
+  a4: [595.28, 841.89],
+  letter: [612, 792],
+};
+
+export function normRot(deg) {
+  return ((Math.round(deg / 90) * 90) % 360 + 360) % 360;
+}
+
+// ---------- page list model ----------
+
+export function rotatePages(pages, ids, delta) {
+  const set = new Set(ids);
+  return pages.map((p) => (set.has(p.id) ? { ...p, rot: normRot(p.rot + delta) } : p));
+}
+
+export function deletePages(pages, ids) {
+  const set = new Set(ids);
+  return pages.filter((p) => !set.has(p.id));
+}
+
+/** Each selected page gets a copy right after it. Returns the new list and the new ids. */
+export function duplicatePages(pages, ids, makeId) {
+  const set = new Set(ids);
+  const out = [];
+  const added = [];
+  for (const p of pages) {
+    out.push(p);
+    if (set.has(p.id)) {
+      const copy = { ...p, id: makeId() };
+      out.push(copy);
+      added.push(copy.id);
+    }
+  }
+  return { pages: out, added };
+}
+
+/**
+ * Moves the pages in `ids` (kept in their current order) so they sit at
+ * `insertAt`, an index into the original list (0 = front, length = end).
+ */
+export function movePages(pages, ids, insertAt) {
+  const set = new Set(ids);
+  const moving = pages.filter((p) => set.has(p.id));
+  if (!moving.length) return pages;
+  let at = Math.max(0, Math.min(insertAt, pages.length));
+  const before = pages.slice(0, at).filter((p) => set.has(p.id)).length;
+  const rest = pages.filter((p) => !set.has(p.id));
+  at -= before;
+  return [...rest.slice(0, at), ...moving, ...rest.slice(at)];
+}
+
+export function rangeIds(pages, fromId, toId) {
+  const a = pages.findIndex((p) => p.id === fromId);
+  const b = pages.findIndex((p) => p.id === toId);
+  if (a < 0 || b < 0) return b < 0 ? [] : [toId];
+  const [lo, hi] = a < b ? [a, b] : [b, a];
+  return pages.slice(lo, hi + 1).map((p) => p.id);
+}
+
+/** Undo stack of snapshots. */
+export function createHistory(limit = 40) {
+  const stack = [];
+  return {
+    push(state) {
+      stack.push(state);
+      if (stack.length > limit) stack.shift();
+    },
+    pop() {
+      return stack.pop();
+    },
+    get size() {
+      return stack.length;
+    },
+    clear() {
+      stack.length = 0;
+    },
+  };
+}
+
+// ---------- ranges and splitting ----------
+
+/**
+ * Parses "1-3, 5, 8-10" (1-based) into groups of 0-based indices.
+ * "7-" runs to the last page and "-3" starts at page 1. Descending ranges
+ * such as "5-3" keep their order.
+ */
+export function parseRanges(text, count) {
+  const parts = String(text)
+    .split(/[,;]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!parts.length) return { error: "Enter pages, like 1-3, 5" };
+  const groups = [];
+  for (const part of parts) {
+    const m = /^(\d+)?\s*(?:[-\u2013]\s*(\d+)?)?$/.exec(part);
+    if (!m || (m[1] === undefined && m[2] === undefined)) return { error: `"${part}" is not a page or range` };
+    const isRange = /[-\u2013]/.test(part);
+    const a = m[1] === undefined ? 1 : Number(m[1]);
+    const b = isRange ? (m[2] === undefined ? count : Number(m[2])) : a;
+    for (const n of [a, b]) {
+      if (n < 1 || n > count) return { error: `Page ${n} is out of range (1-${count})` };
+    }
+    const group = [];
+    const step = a <= b ? 1 : -1;
+    for (let n = a; n !== b + step; n += step) group.push(n - 1);
+    groups.push(group);
+  }
+  return { groups };
+}
+
+export function chunk(count, size) {
+  const n = Math.max(1, Math.floor(size));
+  const groups = [];
+  for (let i = 0; i < count; i += n) {
+    groups.push(Array.from({ length: Math.min(n, count - i) }, (_, k) => i + k));
+  }
+  return groups;
+}
+
+/** "1-3" style label for a group of 0-based indices. */
+export function groupLabel(group) {
+  if (group.length === 1) return String(group[0] + 1);
+  const contiguous = group.every((v, i) => i === 0 || v === group[i - 1] + 1);
+  return contiguous ? `${group[0] + 1}-${group[group.length - 1] + 1}` : `${group[0] + 1}-etc`;
+}
+
+// ---------- page numbers ----------
+
+export const NUMBER_FORMATS = {
+  n: (n) => `${n}`,
+  nOfN: (n, t) => `${n} of ${t}`,
+  pageN: (n) => `Page ${n}`,
+  pageNOfN: (n, t) => `Page ${n} of ${t}`,
+};
+
+/** One label per page, or null where no number is drawn. */
+export function pageNumberLabels(count, { start = 1, format = "n", skipFirst = false } = {}) {
+  const fmt = NUMBER_FORMATS[format] || NUMBER_FORMATS.n;
+  const first = skipFirst ? 1 : 0;
+  const total = start + Math.max(0, count - first) - 1;
+  return Array.from({ length: count }, (_, i) => (i < first ? null : fmt(start + i - first, total)));
+}
+
+/**
+ * Text origin in visual coordinates (origin bottom-left of the page as seen).
+ * `pos` is "top-left" ... "bottom-right".
+ */
+export function anchorPosition(pos, vw, vh, textW, size, margin) {
+  const [v, h] = String(pos).split("-");
+  const x = h === "left" ? margin : h === "right" ? vw - margin - textW : (vw - textW) / 2;
+  const y = v === "top" ? vh - margin - size * 0.75 : margin;
+  return { x, y };
+}
+
+// ---------- coordinates ----------
+
+/** Size of the page as displayed, given its crop box and /Rotate. */
+export function visualSize(rot, box) {
+  const r = normRot(rot);
+  return r === 90 || r === 270 ? { w: box.height, h: box.width } : { w: box.width, h: box.height };
+}
+
+/**
+ * Maps a point in visual space (as displayed, origin bottom-left) to PDF user
+ * space for a page with the given /Rotate and crop box. Content drawn at the
+ * result with rotation `rot` degrees appears upright.
+ */
+export function visualToPage(rot, box, vx, vy) {
+  const W = box.width;
+  const H = box.height;
+  let x;
+  let y;
+  switch (normRot(rot)) {
+    case 90:
+      x = W - vy;
+      y = vx;
+      break;
+    case 180:
+      x = W - vx;
+      y = H - vy;
+      break;
+    case 270:
+      x = vy;
+      y = H - vx;
+      break;
+    default:
+      x = vx;
+      y = vy;
+  }
+  return { x: x + (box.x || 0), y: y + (box.y || 0) };
+}
+
+/** Origin for text of width w and height h centered on (cx, cy) and rotated by deg. */
+export function centeredOrigin(cx, cy, w, h, deg) {
+  const t = (deg * Math.PI) / 180;
+  const dx = w / 2;
+  const dy = h / 2;
+  return {
+    x: cx - (dx * Math.cos(t) - dy * Math.sin(t)),
+    y: cy - (dx * Math.sin(t) + dy * Math.cos(t)),
+  };
+}
+
+/**
+ * Converts an overlay placed in a preview (fractions of the visual page,
+ * origin top-left) to a visual-space rectangle with a bottom-left origin.
+ */
+export function overlayRect(o, vw, vh) {
+  const w = o.w * vw;
+  const h = o.h * vh;
+  return { x: o.x * vw, y: vh - o.y * vh - h, w, h };
+}
+
+// ---------- images to PDF ----------
+
+/**
+ * Page size and image placement in points. Image pixels map to points at
+ * 96 dpi, and a "fit" page is capped at 842 pt on its long side.
+ */
+export function fitImage(imgW, imgH, { size = "fit", orientation = "auto", margin = 0 } = {}) {
+  const m = Math.max(0, margin);
+  if (size === "fit") {
+    let w = imgW * 0.75;
+    let h = imgH * 0.75;
+    const k = Math.min(1, 842 / Math.max(w, h));
+    w *= k;
+    h *= k;
+    return { pageW: w + 2 * m, pageH: h + 2 * m, x: m, y: m, w, h };
+  }
+  let [pw, ph] = PAGE_SIZES[size] || PAGE_SIZES.a4;
+  const landscape = orientation === "landscape" || (orientation === "auto" && imgW > imgH);
+  if (landscape) [pw, ph] = [ph, pw];
+  const aw = Math.max(1, pw - 2 * m);
+  const ah = Math.max(1, ph - 2 * m);
+  const k = Math.min(aw / imgW, ah / imgH);
+  const w = imgW * k;
+  const h = imgH * k;
+  return { pageW: pw, pageH: ph, x: (pw - w) / 2, y: (ph - h) / 2, w, h };
+}
+
+/** EXIF orientation (1-8) of a JPEG, or 1 when absent. */
+export function jpegOrientation(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (b[0] !== 0xff || b[1] !== 0xd8) return 1;
+  let i = 2;
+  while (i + 4 < b.length) {
+    if (b[i] !== 0xff) return 1;
+    const marker = b[i + 1];
+    const len = (b[i + 2] << 8) | b[i + 3];
+    if (marker === 0xe1 && b[i + 4] === 0x45 && b[i + 5] === 0x78 && b[i + 6] === 0x69 && b[i + 7] === 0x66) {
+      const t = i + 10;
+      const le = b[t] === 0x49;
+      const u16 = (o) => (le ? b[o] | (b[o + 1] << 8) : (b[o] << 8) | b[o + 1]);
+      const u32 = (o) => (le ? (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16)) + b[o + 3] * 2 ** 24 : b[o] * 2 ** 24 + ((b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]));
+      const ifd = t + u32(t + 4);
+      const n = u16(ifd);
+      for (let k = 0; k < n; k++) {
+        const e = ifd + 2 + k * 12;
+        if (e + 10 > b.length) return 1;
+        if (u16(e) === 0x0112) return u16(e + 8) || 1;
+      }
+      return 1;
+    }
+    if (marker === 0xda) return 1;
+    i += 2 + len;
+  }
+  return 1;
+}
+
+export function sniffType(bytes) {
+  const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) return "pdf";
+  if (b[0] === 0xff && b[1] === 0xd8) return "jpg";
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "png";
+  return "other";
+}
+
+// ---------- misc ----------
+
+export function formatBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+export function baseName(name) {
+  const stem = String(name || "document").replace(/\.[^.\/\\]+$/, "");
+  return stem.replace(/[\\/:*?"<>|]+/g, "-").trim() || "document";
+}
+
+export function hexToRgb(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex).trim());
+  const v = m ? parseInt(m[1], 16) : 0;
+  return { r: ((v >> 16) & 255) / 255, g: ((v >> 8) & 255) / 255, b: (v & 255) / 255 };
+}

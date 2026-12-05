@@ -1,0 +1,171 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as L from "../vendor/pdf-lib/pdf-lib.esm.min.js";
+import * as pdfjs from "../vendor/pdfjs/pdf.min.mjs";
+import * as ops from "../src/pdfops.mjs";
+import { parseRanges } from "../src/core.mjs";
+
+pdfjs.GlobalWorkerOptions.workerSrc = new URL("../vendor/pdfjs/pdf.worker.min.mjs", import.meta.url).href;
+
+// 1x1 red PNG.
+const PNG = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="), (c) => c.charCodeAt(0));
+
+async function sample(n = 3) {
+  const doc = await L.PDFDocument.create();
+  const font = await doc.embedFont(L.StandardFonts.Helvetica);
+  for (let i = 1; i <= n; i++) {
+    const page = doc.addPage([600, 800]);
+    page.drawText(`Page${i}`, { x: 50, y: 700, size: 30, font });
+  }
+  return doc.save();
+}
+
+async function pageTexts(bytes) {
+  const task = pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 });
+  const doc = await task.promise;
+  const out = [];
+  for (let i = 1; i <= doc.numPages; i++) {
+    const page = await doc.getPage(i);
+    const tc = await page.getTextContent();
+    out.push({ text: tc.items.map((t) => t.str).join(" "), items: tc.items, rotate: page.rotate });
+  }
+  await task.destroy();
+  return out;
+}
+
+test("reorder, rotate, delete and duplicate survive a save and reload", async () => {
+  const src = await sample(3);
+  const pages = [
+    { src: "a", index: 2, rot: 0 },
+    { src: "a", index: 0, rot: 90 },
+    { src: "a", index: 0, rot: 270 },
+  ];
+  const out = await ops.assemble(L, async () => src, pages);
+  const bytes = await out.save();
+  const back = await L.PDFDocument.load(bytes);
+  assert.equal(back.getPageCount(), 3);
+  assert.deepEqual(back.getPages().map((p) => p.getRotation().angle), [0, 90, 270]);
+  const t = await pageTexts(bytes);
+  assert.deepEqual(t.map((p) => p.text), ["Page3", "Page1", "Page1"]);
+});
+
+test("merging two files keeps the requested order", async () => {
+  const a = await sample(2);
+  const b = await sample(1);
+  const out = await ops.assemble(L, async (s) => (s === "a" ? a : b), [
+    { src: "b", index: 0, rot: 0 },
+    { src: "a", index: 1, rot: 180 },
+    { src: "a", index: 0, rot: 0 },
+  ]);
+  const t = await pageTexts(await out.save());
+  assert.deepEqual(t.map((p) => p.text), ["Page1", "Page2", "Page1"]);
+  assert.deepEqual(t.map((p) => p.rotate), [0, 180, 0]);
+});
+
+test("split by ranges gives one file per range", async () => {
+  const doc = await L.PDFDocument.load(await sample(5));
+  const { groups } = parseRanges("1-2, 5", 5);
+  const parts = await ops.splitDoc(L, doc, groups);
+  assert.equal(parts.length, 2);
+  assert.deepEqual((await pageTexts(parts[0])).map((p) => p.text), ["Page1", "Page2"]);
+  assert.deepEqual((await pageTexts(parts[1])).map((p) => p.text), ["Page5"]);
+});
+
+test("page numbers are upright and inside the page on rotated pages", async () => {
+  const out = await ops.assemble(L, async () => sample(3), [
+    { src: "a", index: 0, rot: 0 },
+    { src: "a", index: 1, rot: 90 },
+    { src: "a", index: 2, rot: 0 },
+  ]);
+  await ops.stampNumbers(L, out, { pos: "bottom-center", format: "nOfN", skipFirst: true, size: 12, margin: 28 });
+  const t = await pageTexts(await out.save());
+  assert.ok(!/of/.test(t[0].text));
+  assert.match(t[1].text, /1 of 2/);
+  assert.match(t[2].text, /2 of 2/);
+  const item = t[1].items.find((i) => i.str === "1 of 2");
+  // Visual bottom of a page rotated 90 degrees is the right edge of user space.
+  const [a, b, , , x, y] = item.transform;
+  assert.ok(Math.abs(x - (600 - 28)) < 1, `x=${x}`);
+  assert.ok(y > 350 && y < 450, `y=${y}`);
+  assert.ok(Math.abs(a) < 1e-6 && b > 0, "text runs along +y");
+});
+
+test("watermark is drawn on chosen pages only", async () => {
+  const out = await L.PDFDocument.load(await sample(3));
+  await ops.stampWatermark(L, out, { text: "DRAFT", only: [1], angle: 45 });
+  const t = await pageTexts(await out.save());
+  assert.deepEqual(t.map((p) => p.text.includes("DRAFT")), [false, true, false]);
+});
+
+test("overlays place text and a signature image", async () => {
+  const out = await L.PDFDocument.load(await sample(1));
+  await ops.stampOverlays(L, out, {
+    0: [
+      { type: "text", x: 0.1, y: 0.1, w: 0.3, h: 0.05, text: "Signed by Sam \u2713", size: 14, color: "#112233" },
+      { type: "image", x: 0.5, y: 0.8, w: 0.3, h: 0.1, png: PNG },
+    ],
+  });
+  const bytes = await out.save();
+  const t = await pageTexts(bytes);
+  assert.match(t[0].text, /Signed by Sam \?/);
+  const item = t[0].items.find((i) => i.str.startsWith("Signed"));
+  assert.ok(Math.abs(item.transform[4] - 60) < 1 && item.transform[5] > 690 && item.transform[5] < 720);
+  const task = pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 });
+  const doc = await task.promise;
+  const opList = await (await doc.getPage(1)).getOperatorList();
+  assert.ok(opList.fnArray.includes(pdfjs.OPS.paintImageXObject));
+  await task.destroy();
+});
+
+test("images become pages at the requested size", async () => {
+  const doc = await ops.imagesToDoc(L, [{ bytes: PNG, type: "png", w: 1, h: 1 }, { bytes: PNG, type: "png", w: 1, h: 1 }], { size: "letter", margin: 36 });
+  const back = await L.PDFDocument.load(await doc.save());
+  assert.equal(back.getPageCount(), 2);
+  assert.deepEqual(back.getPage(0).getSize(), { width: 612, height: 792 });
+});
+
+async function formPdf() {
+  const doc = await L.PDFDocument.create();
+  const page = doc.addPage([600, 800]);
+  const form = doc.getForm();
+  const name = form.createTextField("name");
+  name.addToPage(page, { x: 50, y: 700, width: 200, height: 24 });
+  const agree = form.createCheckBox("agree");
+  agree.addToPage(page, { x: 50, y: 650, width: 18, height: 18 });
+  const color = form.createDropdown("color");
+  color.addOptions(["Red", "Blue"]);
+  color.addToPage(page, { x: 50, y: 600, width: 120, height: 24 });
+  const size = form.createRadioGroup("size");
+  size.addOptionToPage("S", page, { x: 50, y: 550, width: 16, height: 16 });
+  size.addOptionToPage("L", page, { x: 80, y: 550, width: 16, height: 16 });
+  doc.addPage([600, 800]);
+  return doc.save();
+}
+
+test("form fields are listed, filled and stay fillable after export", async () => {
+  const src = await formPdf();
+  const fields = ops.listFields(L, await L.PDFDocument.load(src));
+  assert.deepEqual(fields.map((f) => `${f.name}:${f.type}`), ["name:text", "agree:checkbox", "color:dropdown", "size:radio"]);
+  const values = { name: "Ada Lovelace", agree: true, color: "Blue", size: "L" };
+  const out = await ops.assemble(L, async () => src, [{ src: "f", index: 1, rot: 0 }, { src: "f", index: 0, rot: 0 }], { forms: { f: values } });
+  const back = await L.PDFDocument.load(await out.save());
+  const form = back.getForm();
+  assert.equal(form.getTextField("name").getText(), "Ada Lovelace");
+  assert.equal(form.getCheckBox("agree").isChecked(), true);
+  assert.deepEqual(form.getDropdown("color").getSelected(), ["Blue"]);
+  assert.equal(form.getRadioGroup("size").getSelected(), "L");
+});
+
+test("flattening removes fields and keeps the filled text", async () => {
+  const src = await formPdf();
+  const out = await ops.assemble(L, async () => src, [{ src: "f", index: 0, rot: 0 }], { forms: { f: { name: "Grace Hopper" } }, flatten: true });
+  const bytes = await out.save();
+  const back = await L.PDFDocument.load(bytes);
+  assert.equal(back.getForm().getFields().length, 0);
+  assert.match((await pageTexts(bytes))[0].text, /Grace Hopper/);
+});
+
+test("encrypted files are recognized", () => {
+  assert.equal(ops.isEncryptedError(new Error("Input document to `PDFDocument.load` is encrypted.")), true);
+  assert.equal(ops.isEncryptedError(new Error("Failed to parse")), false);
+});

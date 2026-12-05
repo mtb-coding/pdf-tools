@@ -1,0 +1,139 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as C from "../src/core.mjs";
+
+const P = (n) => Array.from({ length: n }, (_, i) => ({ id: `p${i + 1}`, src: "f", index: i, rot: 0 }));
+const ids = (pages) => pages.map((p) => p.id).join(",");
+
+test("rotatePages wraps and only touches selected ids", () => {
+  let pages = C.rotatePages(P(3), ["p2"], -90);
+  assert.equal(pages[1].rot, 270);
+  pages = C.rotatePages(pages, ["p2"], 90);
+  assert.deepEqual(pages.map((p) => p.rot), [0, 0, 0]);
+});
+
+test("deletePages and duplicatePages", () => {
+  assert.equal(ids(C.deletePages(P(4), ["p2", "p4"])), "p1,p3");
+  let n = 0;
+  const r = C.duplicatePages(P(3), ["p1", "p3"], () => `d${++n}`);
+  assert.equal(ids(r.pages), "p1,d1,p2,p3,d2");
+  assert.deepEqual(r.added, ["d1", "d2"]);
+  assert.equal(r.pages[1].index, 0);
+});
+
+test("movePages inserts at an index in the original list", () => {
+  assert.equal(ids(C.movePages(P(5), ["p1"], 3)), "p2,p3,p1,p4,p5");
+  assert.equal(ids(C.movePages(P(5), ["p5"], 0)), "p5,p1,p2,p3,p4");
+  assert.equal(ids(C.movePages(P(5), ["p2", "p4"], 5)), "p1,p3,p5,p2,p4");
+  assert.equal(ids(C.movePages(P(5), ["p2", "p4"], 0)), "p2,p4,p1,p3,p5");
+  assert.equal(ids(C.movePages(P(3), ["p2"], 2)), "p1,p2,p3");
+  assert.equal(ids(C.movePages(P(3), [], 2)), "p1,p2,p3");
+});
+
+test("rangeIds selects inclusively in either direction", () => {
+  assert.deepEqual(C.rangeIds(P(5), "p4", "p2"), ["p2", "p3", "p4"]);
+  assert.deepEqual(C.rangeIds(P(5), "zz", "p2"), ["p2"]);
+});
+
+test("history keeps a bounded stack", () => {
+  const h = C.createHistory(2);
+  h.push(1);
+  h.push(2);
+  h.push(3);
+  assert.equal(h.size, 2);
+  assert.equal(h.pop(), 3);
+  assert.equal(h.pop(), 2);
+  assert.equal(h.pop(), undefined);
+});
+
+test("parseRanges handles lists, open ends and errors", () => {
+  assert.deepEqual(C.parseRanges("1-3, 5, 8-10", 10).groups, [[0, 1, 2], [4], [7, 8, 9]]);
+  assert.deepEqual(C.parseRanges("7-", 9).groups, [[6, 7, 8]]);
+  assert.deepEqual(C.parseRanges("-2", 9).groups, [[0, 1]]);
+  assert.deepEqual(C.parseRanges("3-1", 3).groups, [[2, 1, 0]]);
+  assert.match(C.parseRanges("1-12", 10).error, /out of range/);
+  assert.match(C.parseRanges("a", 10).error, /not a page/);
+  assert.match(C.parseRanges(" , ", 10).error, /Enter pages/);
+  assert.match(C.parseRanges("0", 10).error, /out of range/);
+});
+
+test("chunk and groupLabel", () => {
+  assert.deepEqual(C.chunk(5, 2), [[0, 1], [2, 3], [4]]);
+  assert.deepEqual(C.chunk(2, 1), [[0], [1]]);
+  assert.equal(C.groupLabel([0, 1, 2]), "1-3");
+  assert.equal(C.groupLabel([4]), "5");
+  assert.equal(C.groupLabel([2, 0]), "3-etc");
+});
+
+test("pageNumberLabels formats and skips the first page", () => {
+  assert.deepEqual(C.pageNumberLabels(3, { format: "nOfN" }), ["1 of 3", "2 of 3", "3 of 3"]);
+  assert.deepEqual(C.pageNumberLabels(3, { format: "pageN", start: 5 }), ["Page 5", "Page 6", "Page 7"]);
+  assert.deepEqual(C.pageNumberLabels(3, { format: "nOfN", skipFirst: true }), [null, "1 of 2", "2 of 2"]);
+  assert.deepEqual(C.pageNumberLabels(2, { format: "pageNOfN", start: 2, skipFirst: true }), [null, "Page 2 of 2"]);
+});
+
+test("anchorPosition places text at corners and centers", () => {
+  assert.deepEqual(C.anchorPosition("bottom-center", 600, 800, 100, 10, 20), { x: 250, y: 20 });
+  assert.deepEqual(C.anchorPosition("top-right", 600, 800, 100, 10, 20), { x: 480, y: 772.5 });
+  assert.deepEqual(C.anchorPosition("bottom-left", 600, 800, 100, 10, 20), { x: 20, y: 20 });
+});
+
+test("visualToPage maps each rotation and keeps the crop offset", () => {
+  const box = { x: 10, y: 20, width: 600, height: 800 };
+  assert.deepEqual(C.visualToPage(0, box, 5, 7), { x: 15, y: 27 });
+  assert.deepEqual(C.visualToPage(90, box, 5, 7), { x: 10 + 593, y: 25 });
+  assert.deepEqual(C.visualToPage(180, box, 5, 7), { x: 10 + 595, y: 20 + 793 });
+  assert.deepEqual(C.visualToPage(270, box, 5, 7), { x: 17, y: 20 + 795 });
+  assert.deepEqual(C.visualSize(90, box), { w: 800, h: 600 });
+  assert.deepEqual(C.visualSize(-180, box), { w: 600, h: 800 });
+});
+
+test("centeredOrigin centers text for any angle", () => {
+  const o = C.centeredOrigin(100, 100, 40, 10, 0);
+  assert.deepEqual(o, { x: 80, y: 95 });
+  const r = C.centeredOrigin(100, 100, 40, 10, 90);
+  assert.ok(Math.abs(r.x - 105) < 1e-9 && Math.abs(r.y - 80) < 1e-9);
+});
+
+test("overlayRect flips to a bottom-left origin", () => {
+  assert.deepEqual(C.overlayRect({ x: 0.1, y: 0.2, w: 0.5, h: 0.25 }, 200, 400), { x: 20, y: 220, w: 100, h: 100 });
+});
+
+test("fitImage fits, centers and honors orientation and margin", () => {
+  const a = C.fitImage(1000, 500, { size: "a4", orientation: "auto", margin: 36 });
+  assert.equal(a.pageW, 841.89);
+  assert.ok(Math.abs(a.w - (841.89 - 72)) < 1e-6);
+  assert.ok(Math.abs(a.y - (595.28 - a.h) / 2) < 1e-6);
+  const p = C.fitImage(1000, 500, { size: "letter", orientation: "portrait", margin: 0 });
+  assert.deepEqual([p.pageW, p.pageH, p.w, p.h], [612, 792, 612, 306]);
+  const f = C.fitImage(400, 200, { size: "fit", margin: 10 });
+  assert.deepEqual(f, { pageW: 320, pageH: 170, x: 10, y: 10, w: 300, h: 150 });
+  const big = C.fitImage(4000, 3000, { size: "fit" });
+  assert.ok(Math.abs(big.pageW - 842) < 1e-9);
+});
+
+test("jpegOrientation reads EXIF in both byte orders", () => {
+  const exif = (le, val) => {
+    const tiff = le
+      ? [0x49, 0x49, 0x2a, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, val, 0, 0, 0, 0, 0, 0, 0]
+      : [0x4d, 0x4d, 0, 0x2a, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, val, 0, 0, 0, 0, 0, 0];
+    const body = [0x45, 0x78, 0x69, 0x66, 0, 0, ...tiff];
+    const len = body.length + 2;
+    return new Uint8Array([0xff, 0xd8, 0xff, 0xe1, len >> 8, len & 255, ...body, 0xff, 0xda, 0, 2]);
+  };
+  assert.equal(C.jpegOrientation(exif(true, 6)), 6);
+  assert.equal(C.jpegOrientation(exif(false, 3)), 3);
+  assert.equal(C.jpegOrientation(new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0, 2])), 1);
+  assert.equal(C.jpegOrientation(new Uint8Array([1, 2, 3])), 1);
+});
+
+test("sniffType, formatBytes, baseName, hexToRgb", () => {
+  assert.equal(C.sniffType(new TextEncoder().encode("%PDF-1.7")), "pdf");
+  assert.equal(C.sniffType(new Uint8Array([0x89, 0x50, 0x4e, 0x47])), "png");
+  assert.equal(C.formatBytes(512), "512 B");
+  assert.equal(C.formatBytes(1536), "1.5 KB");
+  assert.equal(C.formatBytes(3 * 1024 * 1024), "3.0 MB");
+  assert.equal(C.baseName("Lab report.final.PDF"), "Lab report.final");
+  assert.equal(C.baseName("a:b?.pdf"), "a-b-");
+  assert.deepEqual(C.hexToRgb("#ff0000"), { r: 1, g: 0, b: 0 });
+});
