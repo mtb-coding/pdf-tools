@@ -36,6 +36,7 @@ const state = {
   meta: { title: "", author: "", subject: "", keywords: "" },
   outline: [], // { id, title, pageId, level }
 };
+let afterOpen = null; // tool to show once the files being chosen are open
 const history = C.createHistory(40);
 const dirty = C.createDirty();
 const fieldCache = new Map();
@@ -261,6 +262,11 @@ async function openFiles(fileList) {
       state.pages = [...state.pages, ...added];
       dirty.mark();
       render();
+      if (afterOpen) {
+        const tool = afterOpen;
+        afterOpen = null;
+        requestTool(tool);
+      }
     }
     if (problems.length) throw userError([...problems, ...notes].join(" "));
     if (added.length) notes.push(`Added ${added.length} page${added.length === 1 ? "" : "s"}.`);
@@ -439,7 +445,9 @@ function renderFiles() {
 
 function render() {
   const has = state.pages.length > 0;
-  $("#empty").hidden = has;
+  $("#start").hidden = has;
+  document.body.classList.toggle("no-pdf", !has);
+  syncPanelVisibility();
   $("#selbar").hidden = !has;
   $("#save").disabled = !has;
   $("#save").classList.toggle("dirty", dirty.value);
@@ -469,8 +477,14 @@ function render() {
 
 // ---------- tools ----------
 
+// With no PDF open the Organize actions are all disabled, so the panel is hidden.
+function syncPanelVisibility() {
+  document.body.classList.toggle("bare", !state.pages.length && state.tool === "organize");
+}
+
 function setTool(tool) {
   state.tool = tool;
+  syncPanelVisibility();
   for (const b of $$(".tools > [data-tool]")) b.setAttribute("aria-selected", String(b.dataset.tool === tool));
   for (const b of $$("[data-tool]", moreMenu)) b.setAttribute("aria-checked", String(b.dataset.tool === tool));
   const picked = C.isMenuTool(tool) && $(`[data-tool="${tool}"]`, moreMenu);
@@ -1990,8 +2004,20 @@ async function doForms() {
 
 // ---------- wiring ----------
 
-$("#open").addEventListener("click", () => $("#file-input").click());
-$("#empty").addEventListener("click", () => $("#file-input").click());
+$("#open").addEventListener("click", () => {
+  afterOpen = null;
+  $("#file-input").click();
+});
+$("#empty").addEventListener("click", () => {
+  afterOpen = null;
+  $("#file-input").click();
+});
+for (const b of $$("[data-quick]")) {
+  b.addEventListener("click", () => {
+    afterOpen = b.dataset.quick;
+    $("#file-input").click();
+  });
+}
 $("#file-input").addEventListener("change", (e) => {
   const files = [...e.target.files];
   e.target.value = "";

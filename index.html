@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>PDF Tools</title>
 <meta name="description" content="Merge, split, sign and edit PDFs in your browser. Files stay on your device.">
-<meta name="theme-color" content="#faf6f0" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#1c1916" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f9f6f1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#191817" media="(prefers-color-scheme: dark)">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
@@ -69,6 +69,7 @@
     <button id="help-open" class="btn icon" type="button" aria-label="Help" title="Help"><svg class="ic"><use href="#i-help"/></svg></button>
     <button id="print" class="btn icon" type="button" aria-label="Print" title="Print" disabled><svg class="ic"><use href="#i-print"/></svg></button>
     <button id="undo" class="btn icon" type="button" aria-label="Undo" title="Undo" disabled><svg class="ic"><use href="#i-undo"/></svg></button>
+    <span class="sep" aria-hidden="true"></span>
     <button id="open" class="btn" type="button" aria-label="Open" title="Open"><svg class="ic"><use href="#i-open"/></svg><span>Open</span></button>
     <button id="save" class="btn primary" type="button" disabled><svg class="ic"><use href="#i-save"/></svg><span>Save</span><span class="dirty-dot" hidden></span></button>
   </div>
@@ -332,7 +333,7 @@
     <section data-panel="headfoot" hidden>
       <h2>Header &amp; footer <button class="help-btn" type="button" data-help="headfoot" aria-label="Help about headers and footers"><svg class="ic"><use href="#i-help"/></svg></button></h2>
       <div class="chips" role="group" aria-label="Insert">
-        <button class="chip" type="button" data-token="page">Page</button><button class="chip" type="button" data-token="total">Total</button><button class="chip" type="button" data-token="date">Date</button><button class="chip" type="button" data-token="file">File</button>
+        <button class="token" type="button" data-token="page">Page</button><button class="token" type="button" data-token="total">Total</button><button class="token" type="button" data-token="date">Date</button><button class="token" type="button" data-token="file">File</button>
       </div>
       <h3>Header</h3>
       <label class="hf-row"><span>Left</span><input id="hf-header-left" type="text" placeholder="{file}" autocomplete="off" spellcheck="false" aria-label="Header left"></label>
@@ -380,11 +381,24 @@
       <button class="link" id="sel-none" type="button">None</button>
       <button class="link" id="sel-export" type="button" hidden>Export checked</button>
     </div>
-    <button class="empty" id="empty" type="button">
-      <svg class="ic big"><use href="#i-open"/></svg>
-      <strong>Open PDFs or images</strong>
-      <span>Or drop them here. Files stay on this device.</span>
-    </button>
+    <div class="start" id="start">
+        <button class="empty" id="empty" type="button">
+          <svg class="ic big"><use href="#i-open"/></svg>
+          <strong>Open PDFs or images</strong>
+          <span>Or drop them here. Files stay on this device.</span>
+        </button>
+      <div class="quick">
+        <h3>Start with</h3>
+        <ul>
+          <li><button type="button" data-quick="organize"><svg class="ic"><use href="#i-grid"/></svg><b>Merge</b><span>Combine files and pages</span></button></li>
+          <li><button type="button" data-quick="compress"><svg class="ic"><use href="#i-compress"/></svg><b>Compress</b><span>Shrink a large file</span></button></li>
+          <li><button type="button" data-quick="sign"><svg class="ic"><use href="#i-pen"/></svg><b>Sign</b><span>Draw or add a signature</span></button></li>
+          <li><button type="button" data-quick="text"><svg class="ic"><use href="#i-text"/></svg><b>Text</b><span>Type onto a page</span></button></li>
+          <li><button type="button" data-quick="redact"><svg class="ic"><use href="#i-redact"/></svg><b>Redact</b><span>Remove text for good</span></button></li>
+          <li><button type="button" data-quick="split"><svg class="ic"><use href="#i-split"/></svg><b>Split</b><span>Cut into several files</span></button></li>
+        </ul>
+      </div>
+    </div>
     <div class="grid" id="grid" aria-label="Pages"></div>
     <div class="editor" id="editor" hidden>
       <div class="pager">
