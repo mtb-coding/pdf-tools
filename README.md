@@ -6,13 +6,13 @@ Live: https://mtb-coding.github.io/pdf-tools/
 
 ## Tools
 
-- **Organize.** Open one or more PDFs and work on all their pages in one grid. Drag pages to reorder them (on a phone, hold a page first). Select pages to rotate, duplicate or delete them. Save exports everything as one PDF, which is how you merge files. Undo steps back through page changes.
+- **Organize.** Open one or more PDFs. New files are added to the grid. Each page has a checkbox and, when more than one file is open, a tag for its source. Check pages across files, drag them into order, and use Export checked to save those pages as one PDF. Save exports every page. You can also type ranges such as `1-3, 5, 8-10` to check pages. Undo reverses page changes.
 - **Split.** Export the selected pages as one PDF, or split into one file per page, every N pages, or ranges such as `1-3, 5, 8-10`. Several files download as a zip.
 - **Images to PDF.** Add JPG or PNG images as pages. Page size can match the image, A4 or Letter, with a margin and orientation. iPhone HEIC photos work in Safari. Other browsers need them saved as JPG first.
 - **PDF to images.** Render all or selected pages to PNG or JPG at 1x, 2x or 3x. Several images download as a zip.
 - **Numbers.** Add page numbers at one of six positions, in the formats `1`, `1 of 9`, `Page 1` or `Page 1 of 9`, with a start number, size and an option to skip the first page.
 - **Watermark.** Add text with a size, opacity, angle and color to all pages or the selected pages.
-- **Sign.** Tap a page to add text, or draw a signature or pick an image of one. Drag to move and resize, then apply.
+- **Sign.** Tap a page to add text, or draw a signature or pick an image of one. Drag to move and resize, then apply. Switching tools asks you to apply or discard unapplied work. A dot on Save means the document has unsaved changes.
 - **Forms.** Fill text, checkbox, dropdown and radio fields. Flatten makes the answers part of the page so they can't be changed.
 
 Numbers, watermarks, signatures and form answers are applied to the working document right away, so the grid shows the result and Undo can remove it.
@@ -31,7 +31,7 @@ There is no build step. Serve the folder with any static server and open `index.
 npm test   # node --test tests/*.test.mjs
 ```
 
-- `src/core.mjs` has the logic that needs no DOM: range parsing, page-number labels, image fitting, coordinate mapping for rotated pages, and the page list operations.
+- `src/core.mjs` has the logic that needs no DOM: range parsing, page-number labels, image fitting, coordinate mapping for rotated pages, the page list operations, and dirty-flag helpers.
 - `src/pdfops.mjs` builds PDFs with pdf-lib and runs in both the browser and node.
 - `tests/pdf.test.mjs` builds PDFs with the vendored pdf-lib, applies edits, and reads the results back with pdf.js.
 - When shell files change, bump `CACHE` in `sw.js`.

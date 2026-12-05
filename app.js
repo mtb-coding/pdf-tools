@@ -34,6 +34,7 @@ const state = {
   formValues: {},
 };
 const history = C.createHistory(40);
+const dirty = C.createDirty();
 const fieldCache = new Map();
 
 // ---------- helpers ----------
@@ -252,6 +253,7 @@ async function openFiles(fileList) {
     if (added.length) {
       pushHistory();
       state.pages = [...state.pages, ...added];
+      dirty.mark();
       render();
     }
     if (problems.length) throw userError([...problems, ...notes].join(" "));
@@ -271,6 +273,7 @@ function undo() {
   if (!snap) return;
   state.pages = snap.pages;
   state.selected = new Set(snap.selected);
+  dirty.mark();
   render();
 }
 
@@ -278,6 +281,7 @@ function commit(pages, selected = state.selected) {
   pushHistory();
   state.pages = pages;
   state.selected = new Set([...selected].filter((id) => pages.some((p) => p.id === id)));
+  dirty.mark();
   render();
 }
 
@@ -292,6 +296,7 @@ async function bake(stamp, opts = {}) {
   state.pages = pagesOf(file);
   state.selected = new Set(keep.map((i) => state.pages[i] && state.pages[i].id).filter(Boolean));
   state.formValues = {};
+  dirty.mark();
   render();
 }
 
@@ -356,7 +361,7 @@ function makeThumb(p) {
   el.dataset.id = p.id;
   el.tabIndex = 0;
   el.setAttribute("role", "button");
-  el.innerHTML = `<div class="sheet"><img alt="" draggable="false"></div><div class="meta"><span class="dot" hidden></span><span class="num"></span></div><span class="tick">${icon("check")}</span>`;
+  el.innerHTML = `<div class="sheet"><img alt="" draggable="false"></div><div class="meta"><span class="src-chip" hidden><span class="dot"></span><span class="src-name"></span></span><span class="num"></span></div><span class="tick" aria-hidden="true">${icon("check")}</span>`;
   return el;
 }
 
@@ -380,13 +385,16 @@ function renderGrid() {
     }
     img.style.transform = p.rot ? `rotate(${p.rot}deg)` : "";
     el.querySelector(".num").textContent = i + 1;
-    const dot = el.querySelector(".dot");
-    dot.hidden = !multi;
-    dot.style.setProperty("--c", state.files.get(p.src).color);
+    const chip = el.querySelector(".src-chip");
+    const file = state.files.get(p.src);
+    chip.hidden = !multi;
+    chip.querySelector(".dot").style.setProperty("--c", file.color);
+    chip.querySelector(".src-name").textContent = C.shortLabel(file.name);
     const sel = state.selected.has(p.id);
     el.classList.toggle("sel", sel);
     el.setAttribute("aria-pressed", String(sel));
-    el.setAttribute("aria-label", `Page ${i + 1}${p.rot ? `, rotated ${p.rot} degrees` : ""}`);
+    el.setAttribute("aria-checked", String(sel));
+    el.setAttribute("aria-label", `Page ${i + 1}${multi ? `, ${file.name}` : ""}${p.rot ? `, rotated ${p.rot} degrees` : ""}`);
     if (grid.children[i] !== el) grid.insertBefore(el, grid.children[i] || null);
   });
   for (const [id, el] of thumbEls) {
@@ -403,10 +411,19 @@ function renderFiles() {
   $("#files").innerHTML = used
     .map((id) => {
       const f = state.files.get(id);
-      const count = state.pages.filter((p) => p.src === id).length;
-      return `<span class="chip">${multi ? `<span class="dot" style="--c:${f.color}"></span>` : ""}<span class="name" title="${esc(f.name)}">${esc(f.name)}</span><span class="meta">${count} p · ${C.formatBytes(f.size)}</span><button type="button" data-remove="${id}" aria-label="Remove ${esc(f.name)}">${icon("x")}</button></span>`;
+      const ofFile = state.pages.filter((p) => p.src === id);
+      const nSel = ofFile.filter((p) => state.selected.has(p.id)).length;
+      const all = ofFile.length > 0 && nSel === ofFile.length;
+      const some = nSel > 0 && !all;
+      return `<span class="chip"><label class="chip-check"><input type="checkbox" data-check-src="${id}" ${all ? "checked" : ""} ${some ? "data-indeterminate" : ""} aria-label="Check all pages of ${esc(f.name)}"></label>${multi ? `<span class="dot" style="--c:${f.color}"></span>` : ""}<span class="name" title="${esc(f.name)}">${esc(f.name)}</span><span class="meta">${ofFile.length} p · ${C.formatBytes(f.size)}</span><button type="button" data-remove="${id}" aria-label="Remove ${esc(f.name)}">${icon("x")}</button></span>`;
     })
     .join("");
+  for (const el of $$("[data-check-src]")) el.indeterminate = el.hasAttribute("data-indeterminate");
+  const scope = $("#sel-scope");
+  const cur = scope.value;
+  scope.hidden = used.length <= 1;
+  scope.innerHTML = `<option value="">All</option>` + used.map((id) => `<option value="${id}">${esc(state.files.get(id).name)}</option>`).join("");
+  if ([...scope.options].some((o) => o.value === cur)) scope.value = cur;
 }
 
 function render() {
@@ -414,11 +431,16 @@ function render() {
   $("#empty").hidden = has;
   $("#selbar").hidden = !has;
   $("#save").disabled = !has;
+  $("#save").classList.toggle("dirty", dirty.value);
+  $("#save .dirty-dot").hidden = !dirty.value;
+  $("#save").title = dirty.value ? "Unsaved changes" : "Save all pages";
   $("#undo").disabled = history.size === 0;
   const n = state.selected.size;
-  $("#sel-count").textContent = `${state.pages.length} page${state.pages.length === 1 ? "" : "s"}${n ? ` · ${n} selected` : ""}`;
+  $("#sel-count").textContent = `${state.pages.length} page${state.pages.length === 1 ? "" : "s"}${n ? ` · ${n} checked` : ""}`;
   $$("[data-act]").forEach((b) => (b.disabled = n === 0));
   $("#sel-none").hidden = n === 0;
+  $("#export-checked").disabled = n === 0;
+  $("#sel-export").hidden = n === 0;
   renderFiles();
   const signing = state.tool === "sign" && has;
   grid.hidden = signing;
@@ -440,6 +462,75 @@ function setTool(tool) {
     if (first !== undefined) state.signIndex = first;
   }
   render();
+}
+
+function pendingKind() {
+  if (state.tool === "sign" && C.hasPendingOverlays(state.overlays)) return "sign";
+  if (state.tool === "forms" && C.hasPendingForms(state.formValues)) return "forms";
+  return null;
+}
+
+function unsaved() {
+  return dirty.value || Boolean(pendingKind());
+}
+
+function ask(title, body, actions) {
+  const dlg = $("#confirm-dialog");
+  $("#confirm-title").textContent = title;
+  $("#confirm-body").textContent = body;
+  const box = $("#confirm-actions");
+  box.innerHTML = actions.map((a) => `<button class="btn${a.primary ? " primary" : ""}" type="button" data-v="${esc(a.value)}">${esc(a.label)}</button>`).join("");
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      dlg.close();
+      resolve(v);
+    };
+    box.onclick = (e) => {
+      const b = e.target.closest("button");
+      if (b) finish(b.dataset.v);
+    };
+    const onCancel = (e) => {
+      e.preventDefault();
+      finish("cancel");
+    };
+    const onBack = (e) => {
+      if (e.target === dlg) finish("cancel");
+    };
+    dlg.addEventListener("cancel", onCancel, { once: true });
+    dlg.addEventListener("click", onBack, { once: true });
+    dlg.showModal();
+    (box.querySelector(".primary") || box.querySelector("button"))?.focus();
+  });
+}
+
+async function requestTool(tool) {
+  if (tool === state.tool) return;
+  const kind = pendingKind();
+  if (kind) {
+    const choice = await ask(
+      "Apply changes?",
+      kind === "sign" ? "You have text or a signature that hasn't been applied yet." : "You have form answers that haven't been applied yet.",
+      [
+        { label: "Cancel", value: "cancel" },
+        { label: "Discard", value: "discard" },
+        { label: "Apply", value: "apply", primary: true },
+      ],
+    );
+    if (choice === "cancel") return;
+    if (choice === "apply") {
+      await run(kind === "sign" ? "Applying" : "Filling form", kind === "sign" ? doSign : doForms);
+      if (pendingKind()) return;
+    } else if (kind === "sign") {
+      state.overlays.clear();
+      activeOv = null;
+    } else {
+      state.formValues = {};
+    }
+  }
+  setTool(tool);
 }
 
 function needPages() {
@@ -575,7 +666,36 @@ async function doSave() {
   const doc = await ops.assemble(L, getBytes, state.pages);
   const name = outName("edited");
   const size = download(await doc.save(), name, "application/pdf");
+  dirty.clear();
+  render();
   return `Saved ${name} (${C.formatBytes(size)})`;
+}
+
+async function doExportChecked() {
+  needPages();
+  const sel = selectedIndices();
+  if (!sel.length) throw userError("Check pages first.");
+  const doc = await ops.assemble(L, getBytes, sel.map((i) => state.pages[i]));
+  const name = outName("checked");
+  const size = download(await doc.save(), name, "application/pdf");
+  return `Saved ${name} (${C.formatBytes(size)})`;
+}
+
+function applySelRanges() {
+  const text = $("#sel-ranges").value;
+  const src = $("#sel-scope").value || null;
+  const count = src ? state.files.get(src).pageCount : state.pages.length;
+  const r = C.idsFromRanges(state.pages, text, { src, count });
+  const info = $("#sel-range-info");
+  if (r.error) {
+    info.textContent = r.error;
+    info.classList.add("error");
+    return;
+  }
+  info.textContent = "";
+  info.classList.remove("error");
+  for (const id of r.ids) state.selected.add(id);
+  render();
 }
 
 // ---------- page grid interaction ----------
@@ -1148,10 +1268,40 @@ $("#sel-none").addEventListener("click", () => {
   render();
 });
 for (const b of $$("[data-act]")) b.addEventListener("click", () => act(b.dataset.act));
-for (const b of $$(".tools button")) b.addEventListener("click", () => setTool(b.dataset.tool));
-$("#files").addEventListener("click", (e) => {
+for (const b of $$(".tools button")) b.addEventListener("click", () => requestTool(b.dataset.tool));
+$("#export-checked").addEventListener("click", () => run("Saving", doExportChecked));
+$("#sel-export").addEventListener("click", () => run("Saving", doExportChecked));
+$("#sel-check").addEventListener("click", applySelRanges);
+$("#sel-ranges").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    applySelRanges();
+  }
+});
+$("#files").addEventListener("change", (e) => {
+  const box = e.target.closest("[data-check-src]");
+  if (!box) return;
+  const id = box.dataset.checkSrc;
+  const ofFile = state.pages.filter((p) => p.src === id);
+  if (box.checked) ofFile.forEach((p) => state.selected.add(p.id));
+  else ofFile.forEach((p) => state.selected.delete(p.id));
+  render();
+});
+$("#files").addEventListener("click", async (e) => {
   const b = e.target.closest("[data-remove]");
-  if (b) commit(state.pages.filter((p) => p.src !== b.dataset.remove));
+  if (!b) return;
+  if (unsaved()) {
+    const choice = await ask("Unsaved changes", "This document has changes that haven't been saved.", [
+      { label: "Cancel", value: "cancel" },
+      { label: "Remove", value: "remove", primary: true },
+    ]);
+    if (choice !== "remove") return;
+  }
+  commit(state.pages.filter((p) => p.src !== b.dataset.remove));
+  if (!state.pages.length) {
+    dirty.clear();
+    render();
+  }
 });
 
 for (const el of $$('input[name="split-mode"], #split-n, #split-ranges')) el.addEventListener("input", updateSplitInfo);
@@ -1238,6 +1388,70 @@ document.addEventListener("keydown", (e) => {
     state.selected.clear();
     render();
   }
+});
+
+function openHelp(id) {
+  const dlg = $("#help-dialog");
+  const prev = document.activeElement;
+  const already = dlg.open;
+  if (!already) dlg.showModal();
+  const body = $("#help-body");
+  for (const sec of $$("section", body)) sec.classList.remove("on");
+  const sec = id && document.getElementById(`help-${id}`);
+  if (sec) {
+    sec.classList.add("on");
+    sec.scrollIntoView({ block: "start" });
+  } else {
+    body.scrollTop = 0;
+  }
+  $("#help-close").focus();
+  if (!already) {
+    dlg.addEventListener(
+      "close",
+      () => {
+        for (const s of $$("section", body)) s.classList.remove("on");
+        if (prev && prev.focus) prev.focus();
+      },
+      { once: true },
+    );
+  }
+}
+
+function trapFocus(dlg) {
+  dlg.addEventListener("keydown", (e) => {
+    if (e.key !== "Tab") return;
+    const list = [...dlg.querySelectorAll("button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])")].filter((el) => !el.disabled && !el.closest("[hidden]"));
+    if (!list.length) return;
+    const first = list[0];
+    const last = list[list.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
+}
+
+trapFocus($("#help-dialog"));
+trapFocus($("#confirm-dialog"));
+$("#help-open").addEventListener("click", () => openHelp());
+$("#help-close").addEventListener("click", () => $("#help-dialog").close());
+$("#help-dialog").addEventListener("click", (e) => {
+  if (e.target === $("#help-dialog")) $("#help-dialog").close();
+});
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-help]");
+  if (!b) return;
+  e.preventDefault();
+  openHelp(b.dataset.help);
+});
+
+window.addEventListener("beforeunload", (e) => {
+  if (!unsaved()) return;
+  e.preventDefault();
+  e.returnValue = "";
 });
 
 render();

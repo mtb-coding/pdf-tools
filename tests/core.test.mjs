@@ -137,3 +137,42 @@ test("sniffType, formatBytes, baseName, hexToRgb", () => {
   assert.equal(C.baseName("a:b?.pdf"), "a-b-");
   assert.deepEqual(C.hexToRgb("#ff0000"), { r: 1, g: 0, b: 0 });
 });
+
+test("createDirty stays set until clear", () => {
+  const d = C.createDirty();
+  assert.equal(d.value, false);
+  d.mark();
+  d.mark();
+  assert.equal(d.value, true);
+  d.clear();
+  assert.equal(d.value, false);
+});
+
+test("hasPendingOverlays and hasPendingForms ignore empty drafts", () => {
+  const ov = new Map([["p1", [{ type: "text", text: "  " }]]]);
+  assert.equal(C.hasPendingOverlays(ov), false);
+  ov.get("p1").push({ type: "text", text: "Hello" });
+  assert.equal(C.hasPendingOverlays(ov), true);
+  assert.equal(C.hasPendingOverlays({ 0: [{ type: "image", png: 1 }] }), true);
+  assert.equal(C.hasPendingForms({}), false);
+  assert.equal(C.hasPendingForms({ f: {} }), false);
+  assert.equal(C.hasPendingForms({ f: { name: "Ada" } }), true);
+});
+
+test("idsFromRanges checks grid positions or a file's original pages", () => {
+  const pages = [
+    { id: "a1", src: "a", index: 0 },
+    { id: "a2", src: "a", index: 1 },
+    { id: "b1", src: "b", index: 0 },
+    { id: "a3", src: "a", index: 2 },
+    { id: "b3", src: "b", index: 2 },
+  ];
+  assert.deepEqual(C.idsFromRanges(pages, "1-2, 5").ids, ["a1", "a2", "b3"]);
+  assert.deepEqual(C.idsFromRanges(pages, " 1 - 3 ,  5 ").ids, ["a1", "a2", "b1", "b3"]);
+  assert.deepEqual(C.idsFromRanges(pages, "1-2, 3", { src: "a", count: 3 }).ids, ["a1", "a2", "a3"]);
+  assert.deepEqual(C.idsFromRanges(pages, "3", { src: "b", count: 3 }).ids, ["b3"]);
+  assert.match(C.idsFromRanges(pages, "2", { src: "b", count: 3 }).error, /None of those pages/);
+  assert.match(C.idsFromRanges(pages, "9", { count: 5 }).error, /out of range/);
+  assert.equal(C.shortLabel("quarterly-report.pdf", 14), "quarterly-rep…");
+  assert.equal(C.shortLabel("notes.pdf"), "notes");
+});

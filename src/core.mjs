@@ -298,3 +298,51 @@ export function hexToRgb(hex) {
   const v = m ? parseInt(m[1], 16) : 0;
   return { r: ((v >> 16) & 255) / 255, g: ((v >> 8) & 255) / 255, b: (v & 255) / 255 };
 }
+
+export function shortLabel(name, max = 14) {
+  const stem = String(name || "").replace(/\.[^.\/\\]+$/, "") || String(name || "");
+  return stem.length <= max ? stem : `${stem.slice(0, max - 1)}…`;
+}
+
+/** A simple dirty flag. It stays set until `clear` is called, including across undo. */
+export function createDirty() {
+  let dirty = false;
+  return {
+    mark() {
+      dirty = true;
+    },
+    clear() {
+      dirty = false;
+    },
+    get value() {
+      return dirty;
+    },
+  };
+}
+
+export function hasPendingOverlays(overlays) {
+  const lists = overlays instanceof Map ? [...overlays.values()] : Object.values(overlays || {});
+  return lists.some((items) => (items || []).some((o) => o.type === "image" || String(o.text || "").trim()));
+}
+
+export function hasPendingForms(values) {
+  return Object.values(values || {}).some((v) => v && typeof v === "object" && Object.keys(v).length > 0);
+}
+
+/**
+ * Page ids matching a range string such as "1-3, 5, 8-10".
+ * With `src`, numbers are 1-based original page numbers in that file.
+ * Without it, they are 1-based positions in the current grid.
+ * `count` is the upper bound passed to parseRanges.
+ */
+export function idsFromRanges(pages, text, { src = null, count = null } = {}) {
+  const pool = src ? pages.filter((p) => p.src === src) : pages;
+  const n = count ?? (src ? Math.max(0, ...pool.map((p) => p.index + 1)) : pages.length);
+  if (!n) return { error: "No pages to select" };
+  const parsed = parseRanges(text, n);
+  if (parsed.error) return parsed;
+  const want = new Set(parsed.groups.flat());
+  const ids = src ? pool.filter((p) => want.has(p.index)).map((p) => p.id) : [...want].filter((i) => pages[i]).map((i) => pages[i].id);
+  if (!ids.length) return { error: "None of those pages are in the grid" };
+  return { ids };
+}
