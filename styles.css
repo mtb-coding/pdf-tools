@@ -396,7 +396,7 @@ body.dragging-pages { cursor: grabbing; user-select: none; -webkit-user-select: 
   position: fixed; z-index: 60; left: 50%; bottom: calc(1.2rem + env(safe-area-inset-bottom)); transform: translateX(-50%);
   max-width: min(30rem, calc(100vw - 2rem)); padding: 0.65rem 1rem; border-radius: 10px;
   background: var(--ink); color: var(--bg); font-size: 0.9rem; font-weight: 550; box-shadow: var(--pop);
-  display: flex; align-items: center; gap: 0.6rem;
+  display: flex; align-items: center; gap: 0.6rem; pointer-events: none;
 }
 .toast.error { background: #8f1f18; color: #fff; }
 .spin { width: 1rem; height: 1rem; flex: none; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin 0.8s linear infinite; }
@@ -550,3 +550,34 @@ h2 .help-btn { vertical-align: 0.12em; }
 
 body.bare .panel { display: none; }
 body.bare .layout { grid-template-columns: minmax(0, 1fr); }
+
+.hint.warn { display: flex; align-items: flex-start; gap: 0.4rem; color: var(--ink); }
+.hint.warn .ic { flex: none; width: 1rem; height: 1rem; margin-top: 0.05rem; color: var(--accent); }
+.sheet-toggle { display: none; }
+
+/* phone with a PDF open: the tool panel is a bottom sheet over the pages */
+@media (max-width: 640px) {
+  body:not(.no-pdf) { padding-bottom: calc(9rem + env(safe-area-inset-bottom)); }
+  body:not(.no-pdf) .panel {
+    position: fixed; z-index: 25; left: 0; right: 0; bottom: 0;
+    max-height: min(62vh, 32rem); overflow-y: auto; overscroll-behavior: contain;
+    padding-bottom: env(safe-area-inset-bottom);
+    background: var(--surface); border-top: 1px solid var(--line); border-radius: 14px 14px 0 0;
+    box-shadow: 0 -8px 24px rgba(40, 25, 10, 0.16);
+  }
+  body:not(.no-pdf) .panel section { border: 0; border-radius: 0; background: transparent; padding-top: 0.85rem; }
+  body:not(.no-pdf) .panel h2 { padding-right: 2.8rem; }
+  body:not(.no-pdf) .sheet-toggle {
+    display: flex; align-items: center; justify-content: center; position: sticky; z-index: 6; top: 0; float: right;
+    width: var(--tap); height: var(--tap); margin: 0.35rem 0.4rem -3.1rem 0;
+    border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); cursor: pointer;
+  }
+  body:not(.no-pdf) .sheet-toggle .ic { transition: transform 0.15s; }
+  body.sheet-min .sheet-toggle .ic { transform: rotate(180deg); }
+  body.sheet-min .panel section > :where(:not(h2):not(.btn.primary.wide)) { display: none; }
+  body.sheet-min .panel section > .btn.primary.wide { margin-top: 0.5rem; }
+  body.sheet-min .panel section[data-panel="organize"] > div.btn-grid { display: grid; grid-template-columns: repeat(4, 1fr); }
+  body.sheet-min .panel [data-panel="organize"] > .btn-grid .btn { font-size: 0; gap: 0; }
+  body.sheet-min .panel [data-panel="organize"] > .btn.primary.wide { display: none; }
+  body:not(.no-pdf) .toast { top: calc(4rem + env(safe-area-inset-top)); bottom: auto; }
+}

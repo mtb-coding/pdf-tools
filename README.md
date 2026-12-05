@@ -37,7 +37,8 @@ Numbers, watermarks, text, signatures and form answers are applied to the workin
 - Cropping hides the rest of the page without deleting it. Use Redact to remove content.
 - Flatten leaves annotations that have no saved appearance as they are.
 
-- pdf-lib can't decrypt PDFs. A file that only has an owner password, which blocks editing, is opened as page images rendered by pdf.js. A file that needs a password to open asks for it and is opened the same way. Text in those pages can't be selected.
+- Locked PDFs are decrypted with qpdf (WebAssembly) after the password is entered, so text, links and forms are kept. If qpdf can't load, for example offline before its first use, the pages open as images rendered by pdf.js.
+- OCR (Tesseract, English only) adds an invisible text layer to scanned pages. It is slow on phones. Its files (about 7 MB) and qpdf (1.4 MB) are loaded on first use and then cached by the service worker in a cache that survives releases.
 - Numbers, watermarks, headers and footers use Helvetica or DejaVu Sans. Helvetica covers Western European characters, and DejaVu Sans adds symbols such as ✓. DejaVu Sans here does not include Cyrillic, Greek or CJK letters, so those become `?`.
 - Text boxes can use Helvetica, Times, Courier or DejaVu Sans. DejaVu Sans covers Western European letters, accented characters and symbols such as ✓. Characters the chosen font cannot draw become `?`. Emoji are not supported.
 - Merging files keeps form fields fillable. Fields with the same name in two files share a value.
@@ -64,3 +65,6 @@ These libraries are vendored in `vendor/` with their license files:
 - [fflate](https://github.com/101arrowz/fflate) 0.8.3, MIT
 - [@pdf-lib/fontkit](https://github.com/Hopding/pdf-lib/tree/master/apps/web/src/assets/fontkit) 1.1.1, MIT, in `vendor/fontkit/`
 - [DejaVu Sans](https://dejavu-fonts.github.io/) (subset, Regular and Bold), Bitstream Vera license, in `vendor/fonts/`
+- [Tesseract.js](https://github.com/naptha/tesseract.js) 7.0.0 and tesseract.js-core 7.0.0 (LSTM builds only), Apache-2.0, in `vendor/tesseract/`
+- English `eng.traineddata` (4.0.0_best_int) from [@tesseract.js-data/eng](https://github.com/naptha/tessdata) 1.0.0, MIT package of the Apache-2.0 tessdata_best model, in `vendor/tesseract/lang/`
+- [qpdf](https://github.com/qpdf/qpdf) 12.2.0, Apache-2.0, built to WebAssembly by [@neslinesli93/qpdf-wasm](https://github.com/neslinesli93/qpdf-wasm) 0.3.1 (ISC) with zlib and libjpeg-turbo, in `vendor/qpdf/` (see NOTICE.md)

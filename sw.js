@@ -1,5 +1,9 @@
 // Bump CACHE when shell files change so old caches are removed on activate.
-const CACHE = "pdf-tools-2026-12-05-4";
+const CACHE = "pdf-tools-2026-12-05-5";
+// OCR and encryption files are large, so they are cached on first use in their own cache,
+// which survives releases. Rename LAZY when those vendored files change.
+const LAZY = "pdf-tools-lazy-tess7-qpdf12.2";
+const LAZY_PATHS = ["/vendor/tesseract/", "/vendor/qpdf/"];
 const SHELL = [
   "./",
   "index.html",
@@ -35,7 +39,7 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith("pdf-tools-") && k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith("pdf-tools-") && k !== CACHE && k !== LAZY).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });
@@ -48,6 +52,20 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   const key = url.origin + url.pathname;
+
+  if (LAZY_PATHS.some((p) => url.pathname.includes(p))) {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(LAZY);
+        const cached = await cache.match(key);
+        if (cached) return cached;
+        const res = await fetch(key);
+        if (res.ok) await cache.put(key, res.clone());
+        return res;
+      })(),
+    );
+    return;
+  }
 
   event.respondWith(
     (async () => {

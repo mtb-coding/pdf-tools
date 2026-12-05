@@ -62,7 +62,7 @@ async function run(label, fn) {
     if (msg) toast(msg);
     else $("#toast").hidden = true;
   } catch (err) {
-    console.error(err);
+    if (!(err && err.userMessage)) console.error(err);
     toast(err && err.userMessage ? err.userMessage : `Something went wrong: ${err && err.message ? err.message : err}`, { error: true });
   } finally {
     document.body.classList.remove("busy");
@@ -135,14 +135,53 @@ function askPassword(name, retry) {
   );
 }
 
-// pdf-lib cannot decrypt, so a locked file is rebuilt from page images rendered by pdf.js.
+// ---------- qpdf (encryption), loaded on first use ----------
+
+let qpdfLoad = null;
+function loadQpdf() {
+  qpdfLoad ||= import("./vendor/qpdf/qpdf.mjs")
+    .then(({ default: create }) =>
+      create({ locateFile: () => new URL("./vendor/qpdf/qpdf.wasm", import.meta.url).href, noInitialRun: true, print: () => {}, printErr: () => {} }),
+    )
+    .catch((err) => {
+      qpdfLoad = null;
+      throw err;
+    });
+  return qpdfLoad;
+}
+
+async function qpdf(args, input) {
+  const q = await loadQpdf();
+  q.FS.writeFile("/in.pdf", input);
+  try {
+    const rc = q.callMain([...args, "/in.pdf", "/out.pdf"]);
+    if (rc !== 0 && rc !== 3) throw new Error(`qpdf exited with ${rc}`); // 3 = warnings only
+    return q.FS.readFile("/out.pdf");
+  } finally {
+    for (const f of ["/in.pdf", "/out.pdf"]) {
+      try {
+        q.FS.unlink(f);
+      } catch {}
+    }
+  }
+}
+
+// A locked file is decrypted with qpdf. If qpdf can't load, it is rebuilt from page images.
 async function openLocked(name, bytes) {
-  let password;
+  let password = "";
   let retry = false;
   for (;;) {
     const task = pdfjs.getDocument({ data: bytes.slice(), password, ...PDFJS_OPTS });
     try {
       const pjs = await task.promise;
+      try {
+        const file = await registerPdf(name, await qpdf([`--password=${password}`, "--decrypt"], bytes));
+        await task.destroy();
+        file.unlocked = true;
+        return file;
+      } catch (err) {
+        console.warn("qpdf unavailable, opening as images", err);
+      }
       const items = [];
       for (let i = 1; i <= pjs.numPages; i++) {
         const page = await pjs.getPage(i);
@@ -240,6 +279,7 @@ async function openFiles(fileList) {
         const opened = await openPdf(file.name, bytes);
         const first = !state.pages.length && !added.length;
         nameFrom(file.name);
+        if (opened.unlocked) notes.push(`${file.name} was unlocked.`);
         if (opened.locked) notes.push(`${file.name} is locked, so its pages were opened as images. Its text can't be selected.`);
         const fresh = pagesOf(opened);
         added.push(...fresh);
@@ -262,6 +302,7 @@ async function openFiles(fileList) {
       state.pages = [...state.pages, ...added];
       dirty.mark();
       render();
+      if (added.length === state.pages.length) setSheet(false);
       if (afterOpen) {
         const tool = afterOpen;
         afterOpen = null;
@@ -485,6 +526,7 @@ function syncPanelVisibility() {
 function setTool(tool) {
   state.tool = tool;
   syncPanelVisibility();
+  setSheet(true);
   for (const b of $$(".tools > [data-tool]")) b.setAttribute("aria-selected", String(b.dataset.tool === tool));
   for (const b of $$("[data-tool]", moreMenu)) b.setAttribute("aria-checked", String(b.dataset.tool === tool));
   const picked = C.isMenuTool(tool) && $(`[data-tool="${tool}"]`, moreMenu);
@@ -496,6 +538,7 @@ function setTool(tool) {
   for (const s of $$("[data-panel]")) s.hidden = s.dataset.panel !== tool;
   if (tool === "compress") $("#cmp-result").textContent = "";
   if (tool === "flatten") $("#fl-info").textContent = "";
+  if (tool === "ocr") $("#ocr-info").textContent = "";
   if (tool === "headfoot") hfFocus = hfFocus || $("#hf-footer-center");
   if (OVERLAY_TOOLS[tool]) {
     const first = selectedIndices()[0];
@@ -1651,6 +1694,134 @@ async function doFlatten() {
   return "Flattened";
 }
 
+// ---------- OCR ----------
+
+async function ocrWorker(onProgress) {
+  const { default: Tesseract } = await import("./vendor/tesseract/tesseract.esm.min.js");
+  const base = new URL("./vendor/tesseract/", import.meta.url).href;
+  return Tesseract.createWorker("eng", 1, {
+    workerPath: `${base}worker.min.js`,
+    corePath: `${base}core`,
+    langPath: `${base}lang`,
+    workerBlobURL: false,
+    cacheMethod: "none", // the service worker keeps these files for offline use
+    logger: (m) => m.status === "recognizing text" && onProgress(m.progress),
+    errorHandler: () => {},
+  });
+}
+
+// Tesseract word boxes in rendered pixels become baseline-aligned runs in PDF space.
+function ocrWords(data, vp, scale) {
+  const out = [];
+  for (const block of data.blocks || [])
+    for (const para of block.paragraphs)
+      for (const line of para.lines) {
+        const b = line.baseline;
+        const at = (x) => b.y0 + ((b.y1 - b.y0) * (x - b.x0)) / (b.x1 - b.x0 || 1);
+        const size = Math.max(4, (line.bbox.y1 - line.bbox.y0) * 0.8) / scale;
+        for (const w of line.words) {
+          const text = w.text.trim();
+          if (!text || w.confidence < 20) continue;
+          const [x0, y0] = vp.convertToPdfPoint(w.bbox.x0, at(w.bbox.x0));
+          const [x1, y1] = vp.convertToPdfPoint(w.bbox.x1, at(w.bbox.x1));
+          out.push({ text, x: x0, y: y0, angle: Math.atan2(y1 - y0, x1 - x0), width: Math.hypot(x1 - x0, y1 - y0), size });
+        }
+      }
+  return out;
+}
+
+async function doOcr() {
+  needPages();
+  const idx = pageScope("ocr-pages");
+  const skip = $("#ocr-skip").checked;
+  const doc = await ops.assemble(L, getBytes, state.pages, { forms: state.formValues });
+  const task = pdfjs.getDocument({ data: await doc.save(), ...PDFJS_OPTS });
+  const layers = new Map();
+  let skipped = 0;
+  let worker = null;
+  try {
+    const pjs = await task.promise;
+    let cur = 0;
+    for (const [k, i] of idx.entries()) {
+      const page = await pjs.getPage(i + 1);
+      if (skip) {
+        const tc = await page.getTextContent();
+        if (tc.items.map((t) => t.str).join("").replace(/\s/g, "").length > 20) {
+          skipped++;
+          continue;
+        }
+      }
+      cur = k + 1;
+      if (!worker) {
+        toast("Loading OCR", { busy: true });
+        try {
+          worker = await ocrWorker((p) => toast(`Reading page ${cur} of ${idx.length} · ${Math.round(p * 100)}%`, { busy: true }));
+        } catch (err) {
+          console.error(err);
+          throw userError("OCR could not load. It needs a connection the first time.");
+        }
+      }
+      toast(`Reading page ${cur} of ${idx.length}`, { busy: true });
+      const base = page.getViewport({ scale: 1 });
+      const scale = Math.min(3, Math.sqrt(9e6 / (base.width * base.height)));
+      const vp = page.getViewport({ scale, rotation: page.rotate });
+      const canvas = await renderPage(page, scale, page.rotate);
+      const { data } = await worker.recognize(canvas, {}, { blocks: true, text: false });
+      canvas.width = canvas.height = 0;
+      layers.set(i, ocrWords(data, vp, scale));
+    }
+  } finally {
+    if (worker) await worker.terminate().catch(() => {});
+    await task.destroy().catch(() => {});
+  }
+  const found = [...layers.values()].filter((w) => w.length).length;
+  const skippedNote = skipped ? ` Skipped ${skipped} with text.` : "";
+  if (!found) {
+    $("#ocr-info").textContent = layers.size ? `No text was found.${skippedNote}` : `All pages already have text.`;
+    return layers.size ? "No text found" : "Nothing to read";
+  }
+  await ops.addTextLayer(L, doc, layers);
+  await swapIn(await doc.save());
+  $("#ocr-info").textContent = `Text added to ${found} page${found === 1 ? "" : "s"}.${skippedNote}`;
+  return "Pages are searchable";
+}
+
+// ---------- protect ----------
+
+async function doProtect() {
+  needPages();
+  const pw = $("#pr-pw").value;
+  if (!pw) throw userError("Enter a password.");
+  if (pw !== $("#pr-pw2").value) throw userError("The passwords don't match.");
+  const owner = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+  const doc = await assembleOut(state.pages);
+  const args = ["--encrypt", `--user-password=${pw}`, `--owner-password=${owner}`, "--bits=256"];
+  if (!$("#pr-print").checked) args.push("--print=none");
+  if (!$("#pr-copy").checked) args.push("--extract=n");
+  if (!$("#pr-edit").checked) args.push("--modify=none");
+  args.push("--");
+  let out;
+  try {
+    out = await qpdf(args, await doc.save());
+  } catch (err) {
+    console.error(err);
+    throw userError("Protect could not load. It needs a connection the first time.");
+  }
+  const name = outName("protected");
+  const size = download(out, name, "application/pdf");
+  $("#pr-pw").value = $("#pr-pw2").value = "";
+  dirty.clear();
+  render();
+  return `Saved ${name} (${C.formatBytes(size)})`;
+}
+
+// ---------- phone tool sheet ----------
+
+function setSheet(open) {
+  document.body.classList.toggle("sheet-min", !open);
+  $("#sheet-toggle").setAttribute("aria-expanded", String(open));
+}
+
 // ---------- header and footer ----------
 
 let hfFocus = null;
@@ -2069,6 +2240,13 @@ $("#crop-go").addEventListener("click", () => run("Cropping", doCrop));
 $("#rs-go").addEventListener("click", () => run("Resizing", doResize));
 $("#rs-size").addEventListener("change", () => ($("#rs-custom").hidden = $("#rs-size").value !== "custom"));
 $("#fl-go").addEventListener("click", () => run("Flattening", doFlatten));
+$("#ocr-go").addEventListener("click", () => run("Loading OCR", doOcr));
+$("#pr-go").addEventListener("click", () => run("Protecting", doProtect));
+$("#ul-go").addEventListener("click", () => {
+  afterOpen = null;
+  $("#file-input").click();
+});
+$("#sheet-toggle").addEventListener("click", () => setSheet(document.body.classList.contains("sheet-min")));
 $("#hf-go").addEventListener("click", () => run("Adding header and footer", doHeaderFooter));
 $("#export-checked").addEventListener("click", () => run("Saving", doExportChecked));
 $("#sel-export").addEventListener("click", () => run("Saving", doExportChecked));

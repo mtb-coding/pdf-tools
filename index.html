@@ -60,6 +60,10 @@
   <symbol id="i-line" viewBox="0 0 24 24"><path d="M5 19 19 5"/></symbol>
   <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M10 5h9v9"/></symbol>
   <symbol id="i-note" viewBox="0 0 24 24"><path d="M5 4h14v10l-6 6H5zM13 20v-6h6M8 9h8M8 12.5h5"/></symbol>
+  <symbol id="i-scan" viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3M8 9h8M8 12h8M8 15h5"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5M12 14.5v2"/></symbol>
+  <symbol id="i-unlock" viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 7.75-1.4M12 14.5v2"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 2.8 19.5h18.4zM12 10v4.5M12 17.2v.1"/></symbol>
   <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.5a2.5 2.5 0 1 1 3.3 2.35c-.8.4-1.4 1-1.4 2v.3"/><circle cx="12" cy="17.15" r="1" fill="currentColor" stroke="none"/></symbol>
 </svg>
 
@@ -95,12 +99,16 @@
       <button role="menuitemradio" aria-checked="false" data-tool="flatten" data-short="Flatten"><svg class="ic"><use href="#i-flatten"/></svg><span>Flatten</span></button>
       <button role="menuitemradio" aria-checked="false" data-tool="headfoot" data-short="Header"><svg class="ic"><use href="#i-header"/></svg><span>Header &amp; footer</span></button>
       <button role="menuitemradio" aria-checked="false" data-tool="info" data-short="Info"><svg class="ic"><use href="#i-bookmark"/></svg><span>Info &amp; bookmarks</span></button>
+      <button role="menuitemradio" aria-checked="false" data-tool="ocr" data-short="OCR"><svg class="ic"><use href="#i-scan"/></svg><span>OCR</span></button>
+      <button role="menuitemradio" aria-checked="false" data-tool="protect" data-short="Protect"><svg class="ic"><use href="#i-lock"/></svg><span>Protect</span></button>
+      <button role="menuitemradio" aria-checked="false" data-tool="unlock" data-short="Unlock"><svg class="ic"><use href="#i-unlock"/></svg><span>Unlock</span></button>
     </div>
   </div>
 </nav>
 
 <main class="layout">
   <aside class="panel" id="panel">
+    <button class="sheet-toggle" id="sheet-toggle" type="button" aria-expanded="true" aria-label="Tool options"><svg class="ic"><use href="#i-down"/></svg></button>
     <section data-panel="organize">
       <h2>Organize <button class="help-btn" type="button" data-help="merge" aria-label="Help about merging"><svg class="ic"><use href="#i-help"/></svg></button></h2>
       <div class="btn-grid">
@@ -364,6 +372,31 @@
       <p class="hint">Saved when you save, export or print.</p>
     </section>
 
+    <section data-panel="ocr" hidden>
+      <h2>OCR <button class="help-btn" type="button" data-help="ocr" aria-label="Help about OCR"><svg class="ic"><use href="#i-help"/></svg></button></h2>
+      <div class="field">Pages
+        <div class="seg" role="radiogroup" aria-label="OCR pages"><label><input type="radio" name="ocr-pages" value="all" checked><span>All</span></label><label><input type="radio" name="ocr-pages" value="checked"><span>Checked</span></label></div>
+      </div>
+      <label class="check"><input id="ocr-skip" type="checkbox" checked><span>Skip pages with text</span></label>
+      <p class="hint warn"><svg class="ic"><use href="#i-alert"/></svg><span>Slow on phones. First use downloads 7 MB.</span></p>
+      <p class="hint" id="ocr-info" aria-live="polite"></p>
+      <button class="btn primary wide" id="ocr-go" type="button"><svg class="ic"><use href="#i-scan"/></svg>Make searchable</button>
+    </section>
+    <section data-panel="protect" hidden>
+      <h2>Protect <button class="help-btn" type="button" data-help="protect" aria-label="Help about password protection"><svg class="ic"><use href="#i-help"/></svg></button></h2>
+      <label class="field">Password<input id="pr-pw" type="password" autocomplete="new-password"></label>
+      <label class="field">Confirm<input id="pr-pw2" type="password" autocomplete="new-password"></label>
+      <label class="check"><input id="pr-print" type="checkbox" checked><span>Allow printing</span></label>
+      <label class="check"><input id="pr-copy" type="checkbox" checked><span>Allow copying</span></label>
+      <label class="check"><input id="pr-edit" type="checkbox" checked><span>Allow editing</span></label>
+      <p class="hint" id="pr-info" aria-live="polite">AES-256</p>
+      <button class="btn primary wide" id="pr-go" type="button"><svg class="ic"><use href="#i-lock"/></svg>Save protected</button>
+    </section>
+    <section data-panel="unlock" hidden>
+      <h2>Unlock <button class="help-btn" type="button" data-help="unlock" aria-label="Help about unlocking"><svg class="ic"><use href="#i-help"/></svg></button></h2>
+      <p class="hint">Open a locked PDF and enter its password. Save keeps it unlocked.</p>
+      <button class="btn primary wide" id="ul-go" type="button"><svg class="ic"><use href="#i-unlock"/></svg>Open locked PDF</button>
+    </section>
     <section data-panel="forms" hidden>
       <h2>Forms</h2>
       <div id="form-fields" class="form-fields"></div>
@@ -512,6 +545,20 @@
       <p>The title, author, subject and keywords are stored in the file and shown by viewers and search tools. They are added when you save, export or print. If the first PDF you open already has them, they are filled in.</p>
       <p>A bookmark is a clickable outline entry that jumps to a page. Tap Add for a bookmark on the current page, then change its title or page number. The arrows move a bookmark up or down, and the side arrows nest it under the bookmark above it. A bookmark follows its page when pages are reordered, and it is left out if its page is deleted or not exported.</p>
     </section>
+    <section id="help-ocr">
+      <h4>OCR</h4>
+      <p>OCR reads the words in scanned pages and adds them as invisible text behind the image, so the PDF can be searched and its text copied. The pages look the same. It reads English only.</p>
+      <p>Each page takes a few seconds on a computer and can take half a minute or more on a phone. The first run downloads about 7 MB, which is kept for offline use. Pages that already have text are skipped unless you clear that option.</p>
+    </section>
+    <section id="help-protect">
+      <h4>Protect</h4>
+      <p>Save protected downloads a copy that needs the password to open, encrypted with AES-256. Your open document stays unlocked. There is no way to recover a forgotten password.</p>
+      <p>Clearing Allow printing, copying or editing asks PDF viewers to block those actions. Most viewers follow this, but some ignore it.</p>
+    </section>
+    <section id="help-unlock">
+      <h4>Unlock</h4>
+      <p>Open a locked PDF and enter its password. The file is decrypted with its text, links and forms kept, and Save writes it without a password. A file that only restricts printing or copying opens without a password.</p>
+    </section>
     <section id="help-print">
       <h4>Print</h4>
       <p>The print button at the top prints every page in the grid with the edits you have applied. Text, marks and signatures that haven't been applied are not printed. On iPhone and iPad it opens the share sheet, where you tap Print.</p>
@@ -530,7 +577,7 @@
     </section>
     <section id="help-locked">
       <h4>Locked PDFs</h4>
-      <p>A password-protected PDF opens as page images, so its text can't be selected. A file that needs a password to open will ask for it.</p>
+      <p>A file that needs a password to open asks for it, and then opens unlocked with its text kept. If the unlock files can't be loaded, for example offline before first use, the pages open as images instead.</p>
     </section>
     <section id="help-undo">
       <h4>Undo</h4>

@@ -414,3 +414,29 @@ test("document info and bookmarks are written and clickable", async () => {
   assert.equal(cleared.getTitle(), undefined);
   assert.equal(cleared.catalog.has(L.PDFName.of("Outlines")), false);
 });
+
+test("an OCR text layer is invisible, searchable and placed on the word boxes", async () => {
+  const doc = await L.PDFDocument.create();
+  doc.addPage([600, 800]);
+  const rotated = doc.addPage([600, 800]);
+  rotated.setRotation(L.degrees(90));
+  const words = [
+    { text: "Hello", x: 100, y: 700, angle: 0, width: 80, size: 20 },
+    { text: "world ✓", x: 190, y: 700, angle: 0, width: 90, size: 20 },
+  ];
+  const n = await ops.addTextLayer(L, doc, new Map([[0, words], [1, [{ text: "Side", x: 300, y: 100, angle: Math.PI / 2, width: 60, size: 18 }]]]));
+  assert.equal(n, 3);
+  const bytes = await doc.save();
+  const [p1, p2] = await pageTexts(bytes);
+  assert.match(p1.text, /Hello/);
+  assert.match(p1.text, /world \?/);
+  const hello = p1.items.find((t) => t.str.startsWith("Hello"));
+  assert.ok(Math.abs(hello.transform[4] - 100) < 0.5 && Math.abs(hello.transform[5] - 700) < 0.5);
+  assert.ok(Math.abs(hello.width - 180) < 1, `width ${hello.width}`); // "Hello" at 100 through "world" ending at 280
+  assert.match(p2.text, /Side/);
+  const task = pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 });
+  const ol = await (await (await task.promise).getPage(1)).getOperatorList();
+  const modes = ol.fnArray.flatMap((fn, k) => (fn === pdfjs.OPS.setTextRenderingMode ? [ol.argsArray[k][0]] : []));
+  await task.destroy();
+  assert.deepEqual(modes, [3]);
+});

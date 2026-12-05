@@ -790,3 +790,29 @@ export function flattenDoc(L, doc, { forms = true, annots = true } = {}) {
   }
   return { annots: flat, kept, fields };
 }
+
+// Invisible text (render mode 3) so scanned pages can be searched and copied.
+// layers: Map of page index -> [{ text, x, y, angle, width, size }] in PDF user space.
+export async function addTextLayer(L, doc, layers) {
+  const font = await doc.embedFont(L.StandardFonts.Helvetica);
+  const pages = doc.getPages();
+  let count = 0;
+  for (const [i, words] of layers) {
+    if (!words.length) continue;
+    const page = pages[i];
+    const key = page.node.newFontDictionary(font.name, font.ref);
+    const list = [L.pushGraphicsState(), L.beginText(), L.setFontAndSize(key, 1), L.setTextRenderingMode(L.TextRenderingMode.Invisible)];
+    for (const w of words) {
+      const text = safeText(font, w.text);
+      const natural = font.widthOfTextAtSize(text, w.size);
+      const stretch = natural > 0 ? w.width / natural : 1;
+      const c = Math.cos(w.angle);
+      const s = Math.sin(w.angle);
+      list.push(L.setTextMatrix(c * w.size * stretch, s * w.size * stretch, -s * w.size, c * w.size, w.x, w.y), L.showText(font.encodeText(text)));
+      count++;
+    }
+    list.push(L.endText(), L.popGraphicsState());
+    page.pushOperators(...list);
+  }
+  return count;
+}
