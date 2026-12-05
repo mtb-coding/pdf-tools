@@ -325,7 +325,7 @@ export function hasPendingOverlays(overlays, type) {
   return lists.some((items) =>
     (items || []).some((o) => {
       if (type && o.type !== type) return false;
-      return o.type === "image" || Boolean(String(o.text || "").trim());
+      return o.type === "text" ? Boolean(String(o.text || "").trim()) : true;
     }),
   );
 }
@@ -491,4 +491,156 @@ export function layoutTextBox({ lines, widths, x, y, w, size, align = "left", le
     return { text, x: lx, y: top - pad - size - i * lead, w: lw };
   });
   return { lines: positioned, box: { x: boxX, y: top - boxH, w: boxW, h: boxH } };
+}
+
+// ---------- print ----------
+
+/** iPhone and iPad, including iPadOS that reports itself as a Mac. */
+export function isIOS(ua = "", platform = "", touchPoints = 0) {
+  return /iPad|iPhone|iPod/.test(ua) || (platform === "MacIntel" && touchPoints > 1);
+}
+
+// ---------- compress ----------
+
+export const COMPRESS_PRESETS = {
+  small: { maxPx: 1200, quality: 0.5 },
+  balanced: { maxPx: 1800, quality: 0.68 },
+  high: { maxPx: 2600, quality: 0.82 },
+};
+
+/** Scales w x h down so the long side is at most maxPx. Never scales up. */
+export function fitPixels(w, h, maxPx) {
+  const long = Math.max(w, h);
+  if (!(long > maxPx)) return { w, h, scaled: false };
+  const k = maxPx / long;
+  return { w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(h * k)), scaled: true };
+}
+
+export function sizeChange(before, after) {
+  const pct = before > 0 ? Math.round((1 - after / before) * 100) : 0;
+  return `${formatBytes(before)} → ${formatBytes(after)}${pct > 0 ? ` (−${pct}%)` : ""}`;
+}
+
+// ---------- annotations ----------
+
+export const ANN_KINDS = ["highlight", "pen", "rect", "ellipse", "line", "arrow", "note"];
+
+/** Drops points closer than minDist to the previous kept point. Keeps the last point. */
+export function thinPoints(points, minDist) {
+  if (points.length <= 2) return points.slice();
+  const out = [points[0]];
+  for (let i = 1; i < points.length - 1; i++) {
+    const [px, py] = out[out.length - 1];
+    if (Math.hypot(points[i][0] - px, points[i][1] - py) >= minDist) out.push(points[i]);
+  }
+  out.push(points[points.length - 1]);
+  return out;
+}
+
+/**
+ * Builds an annotation box from page-fraction points (top-left origin).
+ * Points are stored relative to the box (0..1) so moving changes only x and y.
+ * The box is at least `min` wide and tall, centered on the points.
+ */
+export function annBox(points, min = 0.02) {
+  const xs = points.map((p) => p[0]);
+  const ys = points.map((p) => p[1]);
+  let x0 = Math.min(...xs);
+  let x1 = Math.max(...xs);
+  let y0 = Math.min(...ys);
+  let y1 = Math.max(...ys);
+  if (x1 - x0 < min) {
+    const c = (x0 + x1) / 2;
+    x0 = c - min / 2;
+    x1 = c + min / 2;
+  }
+  if (y1 - y0 < min) {
+    const c = (y0 + y1) / 2;
+    y0 = c - min / 2;
+    y1 = c + min / 2;
+  }
+  const w = x1 - x0;
+  const h = y1 - y0;
+  return { x: x0, y: y0, w, h, pts: points.map(([px, py]) => [(px - x0) / w, (py - y0) / h]) };
+}
+
+/** Absolute page-fraction points of an annotation. */
+export function annPoints(it) {
+  return (it.pts || []).map(([u, v]) => [it.x + u * it.w, it.y + v * it.h]);
+}
+
+/**
+ * Turns a drag into an annotation, or null when the drag is too small.
+ * `points` are page fractions. `aspect` is page width / height, used to
+ * measure lengths evenly.
+ */
+export function annFromDrag(kind, points, aspect = 1) {
+  if (!points.length) return null;
+  const a = points[0];
+  const b = points[points.length - 1];
+  const len = Math.hypot((b[0] - a[0]) * aspect, b[1] - a[1]);
+  if (kind === "pen") {
+    if (points.length < 2) return null;
+    return { kind, ...annBox(thinPoints(points, 0.002)) };
+  }
+  if (len < 0.01) return null;
+  if (kind === "line" || kind === "arrow") return { kind, ...annBox([a, b]) };
+  const x = Math.min(a[0], b[0]);
+  const y = Math.min(a[1], b[1]);
+  return { kind, x, y, w: Math.max(0.01, Math.abs(b[0] - a[0])), h: Math.max(0.01, Math.abs(b[1] - a[1])) };
+}
+
+/** The two barb end points of an arrow head at (x2, y2), in the same units as the input. */
+export function arrowHead(x1, y1, x2, y2, len, spread = 28) {
+  const ang = Math.atan2(y2 - y1, x2 - x1);
+  const s = (spread * Math.PI) / 180;
+  return [
+    [x2 - len * Math.cos(ang - s), y2 - len * Math.sin(ang - s)],
+    [x2 - len * Math.cos(ang + s), y2 - len * Math.sin(ang + s)],
+  ];
+}
+
+/** Points around an ellipse inscribed in a box. */
+export function ellipsePoints(x, y, w, h, n = 72) {
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  return Array.from({ length: n }, (_, i) => {
+    const t = (i / n) * Math.PI * 2;
+    return [cx + (w / 2) * Math.cos(t), cy + (h / 2) * Math.sin(t)];
+  });
+}
+
+/**
+ * Paths to draw for an annotation, in a top-left-origin space of size vw x vh.
+ * Each path is { pts, closed, fill, stroke }.
+ */
+export function annPaths(it, vw, vh) {
+  const bx = it.x * vw;
+  const by = it.y * vh;
+  const bw = it.w * vw;
+  const bh = it.h * vh;
+  const rect = [[bx, by], [bx + bw, by], [bx + bw, by + bh], [bx, by + bh]];
+  const abs = () => annPoints(it).map(([px, py]) => [px * vw, py * vh]);
+  switch (it.kind) {
+    case "highlight":
+    case "note":
+      return [{ pts: rect, closed: true, fill: true, stroke: it.kind === "note" }];
+    case "rect":
+      return [{ pts: rect, closed: true, fill: false, stroke: true }];
+    case "ellipse":
+      return [{ pts: ellipsePoints(bx, by, bw, bh), closed: true, fill: false, stroke: true }];
+    case "line":
+    case "pen":
+      return [{ pts: abs(), closed: false, fill: false, stroke: true }];
+    case "arrow": {
+      const [[x1, y1], [x2, y2]] = abs();
+      const head = arrowHead(x1, y1, x2, y2, Math.max(8, (it.width || 2) * 4));
+      return [
+        { pts: [[x1, y1], [x2, y2]], closed: false, fill: false, stroke: true },
+        { pts: [head[0], [x2, y2], head[1]], closed: false, fill: false, stroke: true },
+      ];
+    }
+    default:
+      return [];
+  }
 }

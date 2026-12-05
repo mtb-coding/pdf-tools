@@ -1,7 +1,9 @@
 // PDF building on top of pdf-lib. The pdf-lib module is passed in as `L`, so
 // the same code runs in the browser and under node --test.
+import { unzlibSync } from "../vendor/fflate/fflate.mjs";
 import {
   anchorPosition,
+  annPaths,
   centeredOrigin,
   embeddedFontFile,
   fitImage,
@@ -12,6 +14,7 @@ import {
   pageNumberLabels,
   standardFontName,
   TEXT_FONTS,
+  textBoxHeight,
   visualSize,
   visualToPage,
   wrapLines,
@@ -251,6 +254,8 @@ export async function stampOverlays(L, doc, overlays, opts = {}) {
         const r = overlayRect(it, vw, vh);
         const p = visualToPage(rot, box, r.x, r.y);
         page.drawImage(img, { x: p.x, y: p.y, width: r.w, height: r.h, rotate: L.degrees(rot) });
+      } else if (it.type === "ann") {
+        await drawAnnotation(L, page, it, { box, rot, vw, vh, font: await fontFor({ font: "helvetica" }) });
       } else if (it.text) {
         const font = await fontFor(it);
         const size = it.size || 14;
@@ -292,6 +297,177 @@ export async function stampOverlays(L, doc, overlays, opts = {}) {
   }
 }
 
+const NOTE_PAD = 6;
+
+/** Note boxes grow to fit their text, so the drawn height comes from the wrapped lines. */
+function noteLayout(font, it, vw, vh) {
+  const size = it.size || 11;
+  const maxW = Math.max(1, it.w * vw - 2 * NOTE_PAD);
+  const lines = wrapLines(it.text || "", maxW, (s) => font.widthOfTextAtSize(safeText(font, s), size)).map((ln) => safeText(font, ln));
+  const h = Math.max(it.h * vh, textBoxHeight(lines.length, size, 1.2, NOTE_PAD));
+  return { size, lines, h };
+}
+
+function svgPathFor(pts, closed, toPage) {
+  const parts = pts.map(([x, y], i) => {
+    const p = toPage(x, y);
+    return `${i ? "L" : "M"}${p.x.toFixed(3)} ${(-p.y).toFixed(3)}`;
+  });
+  return parts.join(" ") + (closed ? " Z" : "");
+}
+
+/**
+ * Draws one annotation into the page content. Paths are built in visual
+ * top-left space and mapped through the page rotation, so they line up with
+ * what the editor showed.
+ */
+async function drawAnnotation(L, page, it, { box, rot, vw, vh, font }) {
+  const toPage = (x, y) => visualToPage(rot, box, x, vh - y);
+  const c = hexToRgb(it.color || "#1b1b1b");
+  const color = L.rgb(c.r, c.g, c.b);
+  let shape = it;
+  let note = null;
+  if (it.kind === "note") {
+    note = noteLayout(font, it, vw, vh);
+    shape = { ...it, h: note.h / vh };
+  }
+  for (const path of annPaths(shape, vw, vh)) {
+    const d = svgPathFor(path.pts, path.closed, toPage);
+    if (it.kind === "highlight") {
+      page.drawSvgPath(d, { x: 0, y: 0, color, opacity: 0.4, blendMode: L.BlendMode.Multiply });
+    } else if (it.kind === "note") {
+      page.drawSvgPath(d, { x: 0, y: 0, color, borderColor: L.rgb(0.55, 0.45, 0.12), borderWidth: 0.75 });
+    } else {
+      page.drawSvgPath(d, { x: 0, y: 0, borderColor: color, borderWidth: it.width || 2, borderLineCap: L.LineCapStyle.Round });
+    }
+  }
+  if (note) {
+    const ink = L.rgb(0.23, 0.18, 0.07);
+    note.lines.forEach((line, i) => {
+      if (!line) return;
+      const x = it.x * vw + NOTE_PAD;
+      const y = vh - it.y * vh - NOTE_PAD - note.size - i * note.size * 1.2;
+      drawVisualText(L, page, line, { font, size: note.size, color: ink, x, y });
+    });
+  }
+}
+
+// ---------- compress ----------
+
+function nameOf(obj) {
+  return obj && typeof obj.asString === "function" ? obj.asString().replace(/^\//, "") : null;
+}
+
+/** Channel count for color spaces we can re-encode, or 0. */
+function channels(L, doc, cs) {
+  const v = cs instanceof L.PDFRef ? doc.context.lookup(cs) : cs;
+  const n = v instanceof L.PDFName ? nameOf(v) : null;
+  if (n === "DeviceRGB") return 3;
+  if (n === "DeviceGray") return 1;
+  if (v instanceof L.PDFArray && nameOf(v.lookup(0)) === "ICCBased") {
+    const icc = v.lookup(1);
+    const N = icc && icc.dict ? icc.dict.lookup(L.PDFName.of("N")) : null;
+    const k = N ? N.asNumber() : 0;
+    return k === 3 || k === 1 ? k : 0;
+  }
+  return 0;
+}
+
+/** Facts about an image XObject that can be re-encoded as JPEG, or null. */
+export function imageInfo(L, doc, dict) {
+  const get = (k) => dict.lookup(L.PDFName.of(k));
+  if (nameOf(get("Subtype")) !== "Image") return null;
+  if (get("ImageMask") === L.PDFBool.True) return null;
+  if (get("Mask") || get("Decode")) return null;
+  const bpc = get("BitsPerComponent");
+  if (!bpc || bpc.asNumber() !== 8) return null;
+  let filter = get("Filter");
+  if (filter instanceof L.PDFArray) filter = filter.size() === 1 ? filter.lookup(0) : null;
+  const f = nameOf(filter);
+  if (f !== "DCTDecode" && f !== "FlateDecode") return null;
+  if (f === "FlateDecode") {
+    let parms = get("DecodeParms");
+    if (parms instanceof L.PDFArray) parms = parms.lookup(0);
+    const pred = parms && parms.lookup ? parms.lookup(L.PDFName.of("Predictor")) : null;
+    if (pred && pred.asNumber() > 1) return null;
+  }
+  const comps = channels(L, doc, dict.get(L.PDFName.of("ColorSpace")));
+  if (!comps) return null;
+  const width = get("Width")?.asNumber();
+  const height = get("Height")?.asNumber();
+  if (!width || !height) return null;
+  return { filter: f, comps, width, height };
+}
+
+/**
+ * Re-encodes embedded images as JPEG. `codec(input, { maxPx, quality })`
+ * gets { kind: "jpeg" | "raw", bytes, width, height, comps } and returns
+ * { bytes, width, height } or null. An image is replaced only when the
+ * result is at least 10% smaller.
+ */
+export async function compressImages(L, doc, { maxPx, quality, minBytes = 12000 }, codec) {
+  let changed = 0;
+  let skipped = 0;
+  let saved = 0;
+  for (const [ref, obj] of doc.context.enumerateIndirectObjects()) {
+    if (!(obj instanceof L.PDFRawStream)) continue;
+    const isImage = nameOf(obj.dict.lookup(L.PDFName.of("Subtype"))) === "Image";
+    if (!isImage) continue;
+    const info = imageInfo(L, doc, obj.dict);
+    if (!info) {
+      skipped++;
+      continue;
+    }
+    if (obj.contents.length < minBytes) continue;
+    let input;
+    if (info.filter === "DCTDecode") {
+      input = { kind: "jpeg", bytes: obj.contents, width: info.width, height: info.height, comps: info.comps };
+    } else {
+      let raw;
+      try {
+        raw = unzlibSync(obj.contents);
+      } catch {
+        skipped++;
+        continue;
+      }
+      if (raw.length !== info.width * info.height * info.comps) {
+        skipped++;
+        continue;
+      }
+      input = { kind: "raw", bytes: raw, width: info.width, height: info.height, comps: info.comps };
+    }
+    let out = null;
+    try {
+      out = await codec(input, { maxPx, quality });
+    } catch {
+      out = null;
+    }
+    if (!out || out.bytes.length >= obj.contents.length * 0.9) {
+      skipped++;
+      continue;
+    }
+    const dict = doc.context.obj({
+      Type: "XObject",
+      Subtype: "Image",
+      Width: out.width,
+      Height: out.height,
+      ColorSpace: "DeviceRGB",
+      BitsPerComponent: 8,
+      Filter: "DCTDecode",
+    });
+    const smask = obj.dict.get(L.PDFName.of("SMask"));
+    if (smask) dict.set(L.PDFName.of("SMask"), smask);
+    doc.context.assign(ref, L.PDFRawStream.of(dict, out.bytes));
+    changed++;
+    saved += obj.contents.length - out.bytes.length;
+  }
+  return { changed, skipped, saved };
+}
+
+/**
+ * Items: { bytes, type: "jpg" | "png", w, h, page?: { w, h } }. A `page`
+ * override draws the image over the whole page at that size.
+ */
 export async function imagesToDoc(L, items, opts) {
   const doc = await L.PDFDocument.create();
   for (const it of items) {

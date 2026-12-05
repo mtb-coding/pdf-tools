@@ -203,3 +203,70 @@ test("multi-line aligned Unicode text embeds with DejaVu and extracts", async ()
   assert.ok(cafe.transform[4] < tick.transform[4], `longer line starts further left ${cafe.transform[4]} vs ${tick.transform[4]}`);
   assert.ok(Math.abs((cafe.transform[4] + cafe.width) - (tick.transform[4] + tick.width)) < 2, "right edges line up");
 });
+
+test("annotations are drawn into the page, including on a rotated page", async () => {
+  const src = await L.PDFDocument.load(await sample(1));
+  src.getPage(0).setRotation(L.degrees(90));
+  const out = await L.PDFDocument.load(await src.save());
+  const C = await import("../src/core.mjs");
+  const arrow = { type: "ann", kind: "arrow", ...C.annBox([[0.1, 0.1], [0.5, 0.3]]), color: "#d03030", width: 3 };
+  await ops.stampOverlays(L, out, {
+    0: [
+      { type: "ann", kind: "highlight", x: 0.1, y: 0.5, w: 0.4, h: 0.05, color: "#ffd84d" },
+      arrow,
+      { type: "ann", kind: "note", x: 0.6, y: 0.6, w: 0.3, h: 0.05, text: "Check this", color: "#ffe36e", size: 11 },
+    ],
+  });
+  const bytes = await out.save();
+  const t = await pageTexts(bytes);
+  assert.match(t[0].text, /Check this/);
+  const task = pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 });
+  const doc = await task.promise;
+  const page = await doc.getPage(1);
+  const ops2 = await page.getOperatorList();
+  // pdf.js folds each path and its paint operator into one constructPath op.
+  const paths = ops2.fnArray.filter((f) => f === pdfjs.OPS.constructPath).length;
+  assert.ok(paths >= 4, "highlight, arrow shaft, arrow head and note are drawn " + paths);
+  // The note text should sit inside the visual page after rotation.
+  const vp = page.getViewport({ scale: 1 });
+  const item = (await page.getTextContent()).items.find((i) => i.str.includes("Check"));
+  const [vx, vy] = vp.convertToViewportPoint(item.transform[4], item.transform[5]);
+  assert.ok(vx > vp.width * 0.55 && vx < vp.width && vy > vp.height * 0.6 && vy < vp.height * 0.75, `note at ${vx},${vy} in ${vp.width}x${vp.height}`);
+  await task.destroy();
+});
+
+test("compressImages re-encodes eligible images and leaves others alone", async () => {
+  const doc = await L.PDFDocument.create();
+  const page = doc.addPage([600, 800]);
+  const W = 400;
+  const H = 300;
+  const raw = new Uint8Array(W * H * 3);
+  let s = 7;
+  for (let i = 0; i < raw.length; i++) {
+    s = (s * 1103515245 + 12345) & 0x7fffffff;
+    raw[i] = s & 0xff;
+  }
+  const img = doc.context.flateStream(raw, { Type: "XObject", Subtype: "Image", Width: W, Height: H, ColorSpace: "DeviceRGB", BitsPerComponent: 8 });
+  const imgRef = doc.context.register(img);
+  const mask = doc.context.flateStream(new Uint8Array(20000).map((_, i) => (i * 37) & 0xff), { Type: "XObject", Subtype: "Image", Width: 400, Height: 400, ImageMask: true, BitsPerComponent: 1 });
+  const maskRef = doc.context.register(mask);
+  page.node.setXObject(L.PDFName.of("Im1"), imgRef);
+  page.node.setXObject(L.PDFName.of("Im2"), maskRef);
+  const loaded = await L.PDFDocument.load(await doc.save());
+  const seen = [];
+  const fakeJpeg = new Uint8Array(900).fill(1);
+  const r = await ops.compressImages(L, loaded, { maxPx: 200, quality: 0.5 }, async (input, opts) => {
+    seen.push({ kind: input.kind, len: input.bytes.length, w: input.width, h: input.height, comps: input.comps, maxPx: opts.maxPx });
+    return { bytes: fakeJpeg, width: 200, height: 150 };
+  });
+  assert.deepEqual(seen, [{ kind: "raw", len: W * H * 3, w: W, h: H, comps: 3, maxPx: 200 }]);
+  assert.equal(r.changed, 1);
+  assert.equal(r.skipped, 1, "the image mask is skipped");
+  const back = await L.PDFDocument.load(await loaded.save());
+  const xo = back.getPage(0).node.Resources().lookup(L.PDFName.of("XObject"));
+  const im1 = xo.lookup(L.PDFName.of("Im1"));
+  assert.equal(im1.dict.lookup(L.PDFName.of("Filter")).asString(), "/DCTDecode");
+  assert.equal(im1.dict.lookup(L.PDFName.of("Width")).asNumber(), 200);
+  assert.equal(im1.contents.length, 900);
+  assert.equal(xo.lookup(L.PDFName.of("Im2")).dict.lookup(L.PDFName.of("ImageMask")), L.PDFBool.True);
+});

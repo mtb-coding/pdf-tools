@@ -13,12 +13,18 @@ Live: https://mtb-coding.github.io/pdf-tools/
 - **Numbers.** Add page numbers at one of six positions, in the formats `1`, `1 of 9`, `Page 1` or `Page 1 of 9`, with a start number, size and an option to skip the first page.
 - **Watermark.** Add text with a size, opacity, angle and color to all pages or the selected pages.
 - **Text.** Tap a page to add a text box, then type in it. You can edit, move and resize the box, and set the font, bold, italic, size, color, alignment and an optional white background. Helvetica, Times and Courier are built in. DejaVu Sans can show accented letters and symbols such as ✓. Emoji are not supported. Italic is not available for DejaVu Sans. Boxes stay editable until you apply them. Switching tools asks you to apply or discard unapplied work.
+- **Annotate.** Highlight, draw freehand, and add boxes, ovals, lines, arrows and sticky notes, with a color and stroke width. Marks can be moved, resized and deleted until you apply them. Undo removes the last unapplied mark. Applied marks are drawn into the page content.
 - **Sign.** Draw a signature or pick an image of one. Drag to move and resize, then apply. Use the Text tool for a name or date. Switching tools asks you to apply or discard unapplied work. A dot on Save means the document has unsaved changes.
 - **Forms.** Fill text, checkbox, dropdown and radio fields. Flatten makes the answers part of the page so they can't be changed.
+- **Compress.** Re-encode photos and scans inside the PDF as JPEG at Small, Balanced or High quality. The size before and after is shown. Images are replaced only when the result is at least 10% smaller.
+- **Print.** The print button sends every page in the grid, with applied edits, to the browser's print dialog. On iPhone and iPad it opens the share sheet instead.
 
 Numbers, watermarks, text, signatures and form answers are applied to the working document right away, so the grid shows the result and Undo can remove it.
 
 ## Limits
+
+- Compress handles 8-bit RGB and grayscale images stored as JPEG or uncompressed Flate data. CMYK, indexed, JPEG 2000, JBIG2 and predictor-encoded images are left as they are. Transparency masks are kept.
+- Annotations are drawn into the page, not added as PDF comment objects, so other apps can't edit them as comments.
 
 - pdf-lib can't decrypt PDFs. A file that only has an owner password, which blocks editing, is opened as page images rendered by pdf.js. A file that needs a password to open asks for it and is opened the same way. Text in those pages can't be selected.
 - Fonts for numbers and watermarks are Helvetica, which covers Western European characters. Other characters become `?`.

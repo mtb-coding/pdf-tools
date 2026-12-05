@@ -226,3 +226,48 @@ test("layoutTextBox aligns lines and maps onto a rotated page", () => {
   assert.equal(p.x, 200 - lay.lines[0].y);
   assert.equal(p.y, lay.lines[0].x);
 });
+
+test("isIOS spots iPhone and iPadOS but not desktop or Android", () => {
+  assert.equal(C.isIOS("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", "iPhone", 5), true);
+  assert.equal(C.isIOS("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "MacIntel", 5), true);
+  assert.equal(C.isIOS("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "MacIntel", 0), false);
+  assert.equal(C.isIOS("Mozilla/5.0 (Linux; Android 14)", "Linux armv8l", 5), false);
+});
+
+test("fitPixels only scales down and keeps the aspect ratio", () => {
+  assert.deepEqual(C.fitPixels(3000, 1500, 1200), { w: 1200, h: 600, scaled: true });
+  assert.deepEqual(C.fitPixels(800, 600, 1200), { w: 800, h: 600, scaled: false });
+  assert.ok(C.COMPRESS_PRESETS.small.maxPx < C.COMPRESS_PRESETS.balanced.maxPx);
+  assert.ok(C.COMPRESS_PRESETS.balanced.quality < C.COMPRESS_PRESETS.high.quality);
+  assert.equal(C.sizeChange(2_000_000, 500_000), "1.9 MB → 488 KB (−75%)");
+  assert.equal(C.sizeChange(1000, 1000), "1000 B → 1000 B");
+});
+
+test("annFromDrag builds boxes and ignores tiny drags", () => {
+  assert.equal(C.annFromDrag("rect", [[0.2, 0.2], [0.203, 0.2]]), null);
+  const r = C.annFromDrag("rect", [[0.5, 0.4], [0.2, 0.1]]);
+  assert.deepEqual([r.x, r.y].map((v) => +v.toFixed(3)), [0.2, 0.1]);
+  assert.deepEqual([r.w, r.h].map((v) => +v.toFixed(3)), [0.3, 0.3]);
+  const line = C.annFromDrag("arrow", [[0.1, 0.5], [0.4, 0.5]]);
+  assert.ok(line.h >= 0.02, "flat line gets a minimum height");
+  const abs = C.annPoints(line).map((p) => p.map((v) => +v.toFixed(6)));
+  assert.deepEqual(abs, [[0.1, 0.5], [0.4, 0.5]]);
+  const moved = { ...line, x: line.x + 0.1 };
+  assert.ok(Math.abs(C.annPoints(moved)[1][0] - 0.5) < 1e-9, "moving shifts points with the box");
+  const pen = C.annFromDrag("pen", [[0.1, 0.1], [0.1001, 0.1], [0.2, 0.2], [0.3, 0.1]]);
+  assert.equal(pen.pts.length, 3, "near-duplicate points are thinned");
+});
+
+test("arrowHead and annPaths produce the expected geometry", () => {
+  const [a, b] = C.arrowHead(0, 0, 100, 0, 10, 30);
+  assert.ok(a[0] < 100 && b[0] < 100);
+  assert.ok(Math.abs(a[1] + b[1]) < 1e-9, "barbs are symmetric");
+  const it = { kind: "arrow", ...C.annBox([[0.1, 0.1], [0.5, 0.1]]), width: 2 };
+  const paths = C.annPaths(it, 600, 800);
+  assert.equal(paths.length, 2);
+  assert.ok(Math.abs(paths[0].pts[1][0] - 300) < 1e-6 && Math.abs(paths[0].pts[1][1] - 80) < 1e-6);
+  const el = C.annPaths({ kind: "ellipse", x: 0, y: 0, w: 0.5, h: 0.5 }, 100, 100)[0];
+  assert.equal(el.closed, true);
+  assert.ok(el.pts.every(([x, y]) => Math.abs(Math.hypot(x - 25, y - 25) - 25) < 1e-6));
+  assert.equal(C.hasPendingOverlays(new Map([["p", [{ type: "ann", kind: "pen" }]]]), "ann"), true);
+});

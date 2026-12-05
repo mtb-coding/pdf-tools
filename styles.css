@@ -375,3 +375,30 @@ h2 .help-btn { vertical-align: 0.12em; }
 .help-body section.on { background: var(--accent-soft); margin: 0 -0.65rem; padding: 0.75rem 0.65rem; border-radius: 12px; border-top-color: transparent; }
 .help-body h4 { margin: 0 0 0.3rem; font-size: 0.95rem; }
 .help-body p { margin: 0; color: var(--muted); font-size: 0.92rem; }
+
+/* annotate */
+.kind-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.35rem; padding: 0.3rem; border-radius: 18px; background: var(--fill); }
+.kind-grid label { position: relative; }
+.kind-grid input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.kind-grid span {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.2rem;
+  min-height: 3.4rem; border-radius: 13px; font-size: 0.74rem; font-weight: 650; color: var(--muted);
+}
+.kind-grid span .ic { width: 1.25rem; height: 1.25rem; }
+.kind-grid input:checked + span { background: var(--surface); color: var(--accent); box-shadow: 0 1px 3px rgba(70, 45, 25, 0.15); }
+.kind-grid input:focus-visible + span { outline: 3px solid var(--accent-ring); }
+.editor.ann-mode .layer { cursor: crosshair; touch-action: none; }
+.ov.ann { cursor: grab; touch-action: none; }
+.ov.ann > svg, .ann-preview { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.ov.ann.note { cursor: default; }
+.ov.ann.note .ov-text {
+  font-family: Helvetica, Arial, sans-serif; font-size: calc(var(--k) * 11px); line-height: 1.2;
+  color: #3a2f12; background: var(--note, #ffe36e); padding: calc(var(--k) * 6px);
+  box-shadow: inset 0 0 0 calc(var(--k) * 0.75px) rgba(140, 115, 30, 0.9); min-height: calc(var(--k) * 26px);
+}
+.ov.ann.note .ov-text:empty::before { content: "Note"; }
+.print-frame { position: fixed; right: 0; bottom: 0; width: 1px; height: 1px; border: 0; opacity: 0; pointer-events: none; }
+@media (max-width: 430px) {
+  #open { width: var(--tap); padding: 0; justify-content: center; }
+  #open span { display: none; }
+}

@@ -270,6 +270,7 @@ function pushHistory() {
 }
 
 function undo() {
+  if (state.tool === "annotate" && popPendingMark()) return;
   const snap = history.pop();
   if (!snap) return;
   state.pages = snap.pages;
@@ -290,7 +291,10 @@ function commit(pages, selected = state.selected) {
 async function bake(stamp, opts = {}) {
   const doc = await ops.assemble(L, getBytes, state.pages, opts);
   if (stamp) await stamp(doc);
-  const bytes = await doc.save();
+  await swapIn(await doc.save());
+}
+
+async function swapIn(bytes) {
   const keep = selectedIndices();
   const file = await registerPdf(`${state.base}.pdf`, bytes);
   pushHistory();
@@ -435,7 +439,8 @@ function render() {
   $("#save").classList.toggle("dirty", dirty.value);
   $("#save .dirty-dot").hidden = !dirty.value;
   $("#save").title = dirty.value ? "Unsaved changes" : "Save all pages";
-  $("#undo").disabled = history.size === 0;
+  $("#print").disabled = !has;
+  syncUndo();
   const n = state.selected.size;
   $("#sel-count").textContent = `${state.pages.length} page${state.pages.length === 1 ? "" : "s"}${n ? ` · ${n} checked` : ""}`;
   $$("[data-act]").forEach((b) => (b.disabled = n === 0));
@@ -443,10 +448,11 @@ function render() {
   $("#export-checked").disabled = n === 0;
   $("#sel-export").hidden = n === 0;
   renderFiles();
-  const editing = (state.tool === "sign" || state.tool === "text") && has;
+  const editing = Boolean(OVERLAY_TOOLS[state.tool]) && has;
   grid.hidden = editing;
   $("#editor").hidden = !editing;
   $("#editor").classList.toggle("text-mode", state.tool === "text");
+  $("#editor").classList.toggle("ann-mode", state.tool === "annotate");
   renderGrid();
   updateSplitInfo();
   if (editing) renderEditor();
@@ -459,16 +465,26 @@ function setTool(tool) {
   state.tool = tool;
   for (const b of $$(".tools button")) b.setAttribute("aria-selected", String(b.dataset.tool === tool));
   for (const s of $$("[data-panel]")) s.hidden = s.dataset.panel !== tool;
-  if (tool === "sign" || tool === "text") {
+  if (tool === "compress") $("#cmp-result").textContent = "";
+  if (OVERLAY_TOOLS[tool]) {
     const first = selectedIndices()[0];
     if (first !== undefined) state.signIndex = first;
   }
   render();
 }
 
+// Tools that use the page editor, and the overlay type each one owns.
+const OVERLAY_TOOLS = { text: "text", annotate: "ann", sign: "image" };
+const PENDING_BODY = {
+  text: "You have text that hasn't been applied yet.",
+  annotate: "You have marks that haven't been applied yet.",
+  sign: "You have a signature that hasn't been applied yet.",
+  forms: "You have form answers that haven't been applied yet.",
+};
+
 function pendingKind() {
-  if (state.tool === "text" && C.hasPendingOverlays(state.overlays, "text")) return "text";
-  if (state.tool === "sign" && C.hasPendingOverlays(state.overlays, "image")) return "sign";
+  const type = OVERLAY_TOOLS[state.tool];
+  if (type && C.hasPendingOverlays(state.overlays, type)) return state.tool;
   if (state.tool === "forms" && C.hasPendingForms(state.formValues)) return "forms";
   return null;
 }
@@ -513,26 +529,20 @@ async function requestTool(tool) {
   if (tool === state.tool) return;
   const kind = pendingKind();
   if (kind) {
-    const body =
-      kind === "text"
-        ? "You have text that hasn't been applied yet."
-        : kind === "sign"
-          ? "You have a signature that hasn't been applied yet."
-          : "You have form answers that haven't been applied yet.";
-    const choice = await ask("Apply changes?", body, [
+    const choice = await ask("Apply changes?", PENDING_BODY[kind], [
       { label: "Cancel", value: "cancel" },
       { label: "Discard", value: "discard" },
       { label: "Apply", value: "apply", primary: true },
     ]);
     if (choice === "cancel") return;
     if (choice === "apply") {
-      const job = kind === "text" ? doText : kind === "sign" ? doSign : doForms;
+      const job = { text: doText, annotate: doAnnotate, sign: doSign, forms: doForms }[kind];
       await run(kind === "forms" ? "Filling form" : "Applying", job);
       if (pendingKind()) return;
     } else if (kind === "forms") {
       state.formValues = {};
     } else {
-      state.overlays = C.clearOverlaysOfType(state.overlays, kind === "text" ? "text" : "image");
+      state.overlays = C.clearOverlaysOfType(state.overlays, OVERLAY_TOOLS[kind]);
       activeOv = null;
     }
   }
@@ -675,6 +685,96 @@ async function doSave() {
   dirty.clear();
   render();
   return `Saved ${name} (${C.formatBytes(size)})`;
+}
+
+async function doPrint() {
+  needPages();
+  const doc = await ops.assemble(L, getBytes, state.pages);
+  const name = outName("print");
+  const blob = new Blob([await doc.save()], { type: "application/pdf" });
+  if (C.isIOS(navigator.userAgent, navigator.platform, navigator.maxTouchPoints)) {
+    const file = new File([blob], name, { type: "application/pdf" });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({ files: [file] });
+        return "";
+      } catch (err) {
+        if (err && err.name === "AbortError") return "";
+      }
+    }
+    // Opening the file shows the PDF preview, which also has Share and Print.
+    download(blob, name, "application/pdf");
+    return "Tap Share, then Print.";
+  }
+  const url = URL.createObjectURL(blob);
+  $("#print-frame")?.remove();
+  const frame = document.createElement("iframe");
+  frame.id = "print-frame";
+  frame.title = "Print";
+  frame.className = "print-frame";
+  frame.src = url;
+  frame.addEventListener("load", () => {
+    try {
+      frame.contentWindow.focus();
+      frame.contentWindow.print();
+      frame.dataset.printed = "1";
+    } catch {
+      window.open(url, "_blank");
+    }
+  }, { once: true });
+  document.body.append(frame);
+  setTimeout(() => URL.revokeObjectURL(url), 120000);
+  return "Opening print";
+}
+
+/** Browser JPEG encoder for ops.compressImages. */
+async function encodeJpeg(img, { maxPx, quality }) {
+  let source;
+  if (img.kind === "jpeg") {
+    source = await createImageBitmap(new Blob([img.bytes], { type: "image/jpeg" }));
+  } else {
+    const n = img.width * img.height;
+    const rgba = new Uint8ClampedArray(n * 4);
+    for (let i = 0; i < n; i++) {
+      const j = i * 4;
+      if (img.comps === 3) {
+        rgba[j] = img.bytes[i * 3];
+        rgba[j + 1] = img.bytes[i * 3 + 1];
+        rgba[j + 2] = img.bytes[i * 3 + 2];
+      } else {
+        rgba[j] = rgba[j + 1] = rgba[j + 2] = img.bytes[i];
+      }
+      rgba[j + 3] = 255;
+    }
+    source = await createImageBitmap(new ImageData(rgba, img.width, img.height));
+  }
+  const fit = C.fitPixels(source.width, source.height, maxPx);
+  const canvas = document.createElement("canvas");
+  canvas.width = fit.w;
+  canvas.height = fit.h;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, fit.w, fit.h);
+  ctx.drawImage(source, 0, 0, fit.w, fit.h);
+  source.close?.();
+  return { bytes: await canvasToBytes(canvas, "image/jpeg", quality), width: fit.w, height: fit.h };
+}
+
+async function doCompress() {
+  needPages();
+  const preset = C.COMPRESS_PRESETS[radio("cmp-preset")] || C.COMPRESS_PRESETS.balanced;
+  const doc = await ops.assemble(L, getBytes, state.pages);
+  const before = (await doc.save()).length;
+  const r = await ops.compressImages(L, doc, preset, encodeJpeg);
+  const bytes = r.changed ? await doc.save() : null;
+  const info = $("#cmp-result");
+  if (!bytes || bytes.length >= before) {
+    info.textContent = `${C.formatBytes(before)}. No images could be made smaller.`;
+    return "No change";
+  }
+  await swapIn(bytes);
+  info.textContent = C.sizeChange(before, bytes.length);
+  return `Compressed: ${info.textContent}`;
 }
 
 async function doExportChecked() {
@@ -904,11 +1004,12 @@ function styleText(el, it) {
 
 function renderOverlays() {
   const p = currentPage();
-  const kind = state.tool === "sign" ? "image" : "text";
+  const kind = OVERLAY_TOOLS[state.tool] || "text";
   layer.innerHTML = "";
   for (const it of itemsFor(p).filter((o) => o.type === kind)) {
     const el = document.createElement("div");
-    el.className = `ov${it.type === "image" ? " img" : ""}${it.id === activeOv ? " on" : ""}`;
+    const extra = it.type === "image" ? " img" : it.type === "ann" ? ` ann${it.kind === "note" ? " note" : ""}` : "";
+    el.className = `ov${extra}${it.id === activeOv ? " on" : ""}`;
     el.dataset.oid = it.id;
     el.style.left = `${it.x * 100}%`;
     el.style.top = `${it.y * 100}%`;
@@ -916,6 +1017,13 @@ function renderOverlays() {
     if (it.type === "image") {
       el.style.height = `${it.h * 100}%`;
       el.innerHTML = `<img src="${it.url}" alt="">`;
+    } else if (it.type === "ann" && it.kind !== "note") {
+      el.style.height = `${it.h * 100}%`;
+      el.innerHTML = markSvg(it);
+    } else if (it.type === "ann") {
+      el.innerHTML = `<div class="ov-text" contenteditable="true" spellcheck="false"></div>`;
+      el.firstElementChild.textContent = it.text;
+      el.style.setProperty("--note", it.color);
     } else {
       el.innerHTML = `<div class="ov-text" contenteditable="true" spellcheck="false"></div>`;
       const box = el.firstElementChild;
@@ -928,6 +1036,103 @@ function renderOverlays() {
     layer.append(el);
   }
   syncProps();
+  syncUndo();
+}
+
+// ---------- annotate ----------
+
+const MARK_COLORS = { highlight: "#ffd84d", note: "#ffe36e", default: "#d0402f" };
+const markColors = {};
+const markKind = () => radio("ann-kind") || "highlight";
+const markColor = (kind) => markColors[kind] || MARK_COLORS[kind] || MARK_COLORS.default;
+
+function pathMarkup(path, it) {
+  const d = path.pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(2)} ${y.toFixed(2)}`).join(" ") + (path.closed ? " Z" : "");
+  if (it.kind === "highlight") return `<path d="${d}" fill="${esc(it.color)}" fill-opacity="0.4" style="mix-blend-mode:multiply"/>`;
+  return `<path d="${d}" fill="none" stroke="${esc(it.color)}" stroke-width="${it.width}" stroke-linecap="round" stroke-linejoin="round"/>`;
+}
+
+/** SVG for a mark inside its own box, in page points so stroke widths match the PDF. */
+function markSvg(it) {
+  const W = it.w * pageFrame.vw;
+  const H = it.h * pageFrame.vh;
+  const local = { ...it, x: 0, y: 0, w: 1, h: 1 };
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${C.annPaths(local, W, H).map((pa) => pathMarkup(pa, it)).join("")}</svg>`;
+}
+
+function hasPendingMarks() {
+  return state.tool === "annotate" && state.pages.length > 0 && itemsFor(currentPage()).some((o) => o.type === "ann");
+}
+
+function syncUndo() {
+  $("#undo").disabled = history.size === 0 && !hasPendingMarks();
+}
+
+function popPendingMark() {
+  if (!state.pages.length) return false;
+  const list = itemsFor(currentPage());
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].type !== "ann") continue;
+    list.splice(i, 1);
+    activeOv = null;
+    renderOverlays();
+    return true;
+  }
+  return false;
+}
+
+function addMark(item) {
+  const it = { id: uid("o"), type: "ann", color: markColor(item.kind), width: Number($("#ann-width").value) || 3, ...item };
+  itemsFor(currentPage()).push(it);
+  activeOv = it.id;
+  renderOverlays();
+  return it;
+}
+
+function addNote(x, y) {
+  const it = addMark({ kind: "note", x: Math.min(x, 0.7), y, w: 0.28, h: 0.04, text: "", size: 11 });
+  $(`.ov[data-oid="${it.id}"] .ov-text`, layer)?.focus();
+}
+
+function layerPoint(e) {
+  const r = layer.getBoundingClientRect();
+  return [Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)), Math.max(0, Math.min(1, (e.clientY - r.top) / r.height))];
+}
+
+let markDraw = null;
+function drawPreview() {
+  const item = C.annFromDrag(markDraw.kind, markDraw.pts, pageFrame.vw / pageFrame.vh);
+  let svg = $(".ann-preview", layer);
+  if (!svg) {
+    layer.insertAdjacentHTML("beforeend", `<svg class="ann-preview" preserveAspectRatio="none"></svg>`);
+    svg = $(".ann-preview", layer);
+  }
+  svg.setAttribute("viewBox", `0 0 ${pageFrame.vw} ${pageFrame.vh}`);
+  const it = item && { ...item, color: markColor(markDraw.kind), width: Number($("#ann-width").value) || 3 };
+  svg.innerHTML = it ? C.annPaths(it, pageFrame.vw, pageFrame.vh).map((pa) => pathMarkup(pa, it)).join("") : "";
+}
+
+function syncMarkProps(it) {
+  const kind = it ? it.kind : markKind();
+  $("#ann-color").value = it ? it.color : markColor(kind);
+  if (it && it.width) $("#ann-width").value = it.width;
+  $("#ann-width-out").textContent = $("#ann-width").value;
+}
+
+function editMark() {
+  const it = activeOv && findOv(activeOv);
+  if (!it || it.type !== "ann") {
+    markColors[markKind()] = $("#ann-color").value;
+    return;
+  }
+  it.color = $("#ann-color").value;
+  it.width = Number($("#ann-width").value) || 3;
+  markColors[it.kind] = it.color;
+  renderOverlays();
+}
+
+async function doAnnotate() {
+  return applyOverlays("ann");
 }
 
 function findOv(id) {
@@ -975,6 +1180,7 @@ function syncProps() {
   const it = activeOv && findOv(activeOv);
   if (it && it.type === "text") writeTextStyle(it);
   else writeTextStyle(null);
+  if (state.tool === "annotate") syncMarkProps(it && it.type === "ann" ? it : null);
 }
 
 function applyTextStyle() {
@@ -998,6 +1204,13 @@ let ovDrag = null;
 let tapStart = null;
 layer.addEventListener("pointerdown", (e) => {
   const el = e.target.closest(".ov");
+  if (!el && state.tool === "annotate" && markKind() !== "note" && e.button <= 0) {
+    if (activeOv) selectOv(null);
+    e.preventDefault();
+    markDraw = { kind: markKind(), pts: [layerPoint(e)], id: e.pointerId };
+    layer.setPointerCapture(e.pointerId);
+    return;
+  }
   if (!el) {
     tapStart = { x: e.clientX, y: e.clientY, id: e.pointerId };
     return;
@@ -1021,6 +1234,13 @@ layer.addEventListener("pointerdown", (e) => {
   layer.setPointerCapture(e.pointerId);
 });
 layer.addEventListener("pointermove", (e) => {
+  if (markDraw && e.pointerId === markDraw.id) {
+    const pt = layerPoint(e);
+    if (markDraw.kind === "pen") markDraw.pts.push(pt);
+    else markDraw.pts = [markDraw.pts[0], pt];
+    drawPreview();
+    return;
+  }
   if (!ovDrag || e.pointerId !== ovDrag.id) return;
   const { it, el, rect } = ovDrag;
   const dx = (e.clientX - ovDrag.x0) / rect.width;
@@ -1032,6 +1252,10 @@ layer.addEventListener("pointermove", (e) => {
     if (it.type === "image") {
       it.h = (w * ovDrag.oh) / ovDrag.ow;
       el.style.height = `${it.h * 100}%`;
+    } else if (it.type === "ann" && it.kind !== "note") {
+      it.h = Math.max(0.01, Math.min(1 - it.y, ovDrag.oh + dy));
+      el.style.height = `${it.h * 100}%`;
+      el.querySelector("svg").outerHTML = markSvg(it);
     }
   } else {
     const w = el.offsetWidth / rect.width;
@@ -1044,6 +1268,14 @@ layer.addEventListener("pointermove", (e) => {
 });
 const endOv = () => (ovDrag = null);
 layer.addEventListener("pointerup", (e) => {
+  if (markDraw && e.pointerId === markDraw.id) {
+    const { kind, pts } = markDraw;
+    markDraw = null;
+    $(".ann-preview", layer)?.remove();
+    const item = C.annFromDrag(kind, pts, pageFrame.vw / pageFrame.vh);
+    if (item) addMark(item);
+    return;
+  }
   endOv();
   if (!tapStart || tapStart.id !== e.pointerId) return;
   const moved = Math.hypot(e.clientX - tapStart.x, e.clientY - tapStart.y);
@@ -1053,11 +1285,18 @@ layer.addEventListener("pointerup", (e) => {
     selectOv(null);
     return;
   }
+  if (state.tool === "annotate") {
+    const [x, y] = layerPoint(e);
+    addNote(x, y);
+    return;
+  }
   if (state.tool !== "text") return;
   const rect = layer.getBoundingClientRect();
   addText((e.clientX - rect.left) / rect.width, Math.max(0, (e.clientY - rect.top) / rect.height - 0.012));
 });
 layer.addEventListener("pointercancel", () => {
+  markDraw = null;
+  $(".ann-preview", layer)?.remove();
   endOv();
   tapStart = null;
 });
@@ -1114,11 +1353,11 @@ async function applyOverlays(type) {
   state.pages.forEach((p, i) => {
     const items = (state.overlays.get(p.id) || []).filter((o) => {
       if (o.type !== type) return false;
-      return type === "image" || String(o.text || "").trim();
+      return type !== "text" || String(o.text || "").trim();
     });
     if (items.length) map[i] = items;
   });
-  if (!Object.keys(map).length) throw userError(type === "text" ? "Add text first." : "Add a signature first.");
+  if (!Object.keys(map).length) throw userError({ text: "Add text first.", ann: "Add a mark first.", image: "Add a signature first." }[type]);
   const opts = type === "text" ? await fontOptsFor(map) : {};
   await bake((doc) => ops.stampOverlays(L, doc, map, opts));
   state.overlays = C.clearOverlaysOfType(state.overlays, type);
@@ -1345,6 +1584,20 @@ $("#image-input").addEventListener("change", (e) => {
 });
 $("#save").addEventListener("click", () => run("Saving", doSave));
 $("#undo").addEventListener("click", undo);
+$("#print").addEventListener("click", () => run("Preparing to print", doPrint));
+$("#cmp-go").addEventListener("click", () => run("Compressing", doCompress));
+$("#ann-go").addEventListener("click", () => run("Applying", doAnnotate));
+$("#ann-color").addEventListener("input", editMark);
+$("#ann-width").addEventListener("input", () => {
+  $("#ann-width-out").textContent = $("#ann-width").value;
+  editMark();
+});
+for (const r of $$('input[name="ann-kind"]')) {
+  r.addEventListener("change", () => {
+    if (activeOv) selectOv(null);
+    syncMarkProps(null);
+  });
+}
 $("#sel-all").addEventListener("click", () => {
   state.selected = new Set(state.pages.map((p) => p.id));
   render();
